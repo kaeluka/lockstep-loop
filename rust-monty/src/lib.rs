@@ -14,7 +14,16 @@ use monty_types::{
     ResourceLimits, SleepMode,
 };
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, panic::AssertUnwindSafe, path::Path, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    panic::AssertUnwindSafe,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 /// Independent of the loop's assistant-turn budget. Host callbacks remain trusted,
 /// synchronous Rust: a blocking callback cannot be preempted by these deadlines.
@@ -58,6 +67,12 @@ pub enum Error {
     HostPanic(String),
     #[error("host tool returned an unsupported JSON value: {0}")]
     HostValue(String),
+    #[error("unsupported program input: {0}")]
+    InputValue(String),
+    #[error("Python program failed: {0}")]
+    Python(String),
+    #[error("Monty execution pool is closed")]
+    Closed,
 }
 
 /// Shared local worker pool. Tools made by it bind their own environment-local
@@ -66,6 +81,7 @@ pub enum Error {
 pub struct CodeModeFactory {
     pool: Arc<Pool>,
     limits: Limits,
+    closed: Arc<AtomicBool>,
 }
 impl CodeModeFactory {
     /// `worker` must be an explicitly selected, trusted Monty 1.7.0 executable.
@@ -98,6 +114,7 @@ impl CodeModeFactory {
         Ok(Self {
             pool: Arc::new(Pool::new(config).await?),
             limits,
+            closed: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -203,9 +220,37 @@ impl CodeModeFactory {
         })
     }
 
-    /// Close the pool after all executions finish. Dropped executions discard
-    /// their checkout; this is not rollback of arbitrary host callback effects.
+    /// Execute a tool-free program with JSON data injected as the Python global
+    /// `input`. Return its JSON-compatible last expression directly, not a tool
+    /// result envelope. No host functions or ambient capabilities are supplied.
+    /// Syntax/runtime errors and unsupported return values are failures here.
+    /// Input is transferred as data, never interpolated into Python source.
+    ///
+    /// This isolates effects, not arbitrary Python nondeterminism: the caller
+    /// must still avoid process-dependent hashing/identity (see the README).
+    pub async fn run_pure(&self, source: &str, input: &Value) -> Result<Value, Error> {
+        let input = codec::from_json(input, self.limits.value_bytes).map_err(Error::InputValue)?;
+        let result = self
+            .tool([])?
+            .execute_source(source, vec![("input".into(), input)])
+            .await?;
+        if result["ok"] == true {
+            Ok(result["value"].clone())
+        } else {
+            Err(Error::Python(
+                result["error"]
+                    .as_str()
+                    .unwrap_or("unsupported Python result")
+                    .into(),
+            ))
+        }
+    }
+
+    /// Close the pool after all executions finish. Future executions through any
+    /// clone fail. Dropped executions discard their checkout; this is not rollback
+    /// of arbitrary host callback effects.
     pub async fn close(&self) {
+        self.closed.store(true, Ordering::Release);
         self.pool.close().await;
     }
 }
@@ -244,15 +289,29 @@ impl CodeModeTool {
                 self.factory.limits.value_bytes,
             ));
         };
+        self.execute_source(code, vec![]).await
+    }
+
+    async fn execute_source(
+        &self,
+        code: &str,
+        inputs: Vec<(String, MontyObject)>,
+    ) -> Result<Value, Error> {
+        if self.factory.closed.load(Ordering::Acquire) {
+            return Err(Error::Closed);
+        }
         if code.len() > self.factory.limits.source_bytes {
             return Err(Error::Limit("source bytes"));
         }
-        tokio::time::timeout(self.factory.limits.wall_time, self.run(code.to_owned()))
-            .await
-            .map_err(|_| Error::Deadline)?
+        tokio::time::timeout(
+            self.factory.limits.wall_time,
+            self.run(code.to_owned(), inputs),
+        )
+        .await
+        .map_err(|_| Error::Deadline)?
     }
 
-    async fn run(&self, code: String) -> Result<Value, Error> {
+    async fn run(&self, code: String, inputs: Vec<(String, MontyObject)>) -> Result<Value, Error> {
         let limits = &self.factory.limits;
         let config = ReplConfig {
             script_name: "codemode.py".into(),
@@ -277,7 +336,7 @@ impl CodeModeTool {
             ..Default::default()
         };
         let mut session = self.factory.pool.checkout(&config).await?;
-        let result = self.drive(&mut session, code).await;
+        let result = self.drive(&mut session, code, inputs).await;
         // Never reuse interpreter state, including after exceptions/resource limits.
         // On cancellation Drop requests worker termination; on normal paths await it.
         let _ = session.terminate().await;
@@ -294,12 +353,17 @@ impl CodeModeTool {
         }
     }
 
-    async fn drive(&self, session: &mut Checkout, code: String) -> Result<Value, Error> {
-        let inputs: Vec<_> = self
-            .bindings
-            .keys()
-            .map(|name| (name.clone(), MontyObject::function(name.clone(), None)))
-            .collect();
+    async fn drive(
+        &self,
+        session: &mut Checkout,
+        code: String,
+        mut inputs: Vec<(String, MontyObject)>,
+    ) -> Result<Value, Error> {
+        inputs.extend(
+            self.bindings
+                .keys()
+                .map(|name| (name.clone(), MontyObject::function(name.clone(), None))),
+        );
         let mut discard_print = on_print_sync(|_, _| {});
         let mut event = session
             .feed(code, inputs, vec![], true, &mut discard_print)

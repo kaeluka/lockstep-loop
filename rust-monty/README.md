@@ -67,6 +67,21 @@ of the core's synchronous/infallible `Tool<Value>` convenience trait. Propagate
 infrastructure `Err`s to your driver; do not turn worker crashes into cached facts.
 `SubagentTool` is not an ordinary callable and is not accepted by this factory.
 
+### Tool-free programs
+
+`factory.run_pure(source, &input).await` injects JSON data as the Python global
+`input` into a fresh worker, without any host functions or ambient capabilities.
+Its JSON-compatible last expression is returned directly; Python errors and
+unsupported results are `Err`, not successful error-valued observations. Input is
+transferred through the strict JSON codec, never interpolated into source. All
+existing limits and the determinism caveat below still apply. A returned dict
+containing `ok`/`value` keys is ordinary data, not a control envelope.
+
+This is execution infrastructure for tool-free transformations, not a new lockstep
+agent/history abstraction. The higher-level framework supplies typed contracts,
+scheduling, and provenance. `close()` prevents future executions through every
+clone and closes the shared pool; call it after in-flight executions finish.
+
 ### Python interface and result contract
 
 - Each supplied tool is a Python global function with the same name. Names must be

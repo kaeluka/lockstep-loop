@@ -35,6 +35,57 @@ fn read_tool(value: i64, calls: Arc<AtomicUsize>) -> Arc<dyn Tool<Value>> {
         },
     ))
 }
+#[tokio::test]
+#[ignore = "requires the native Monty 1.7.0 worker"]
+async fn pure_programs_receive_data_without_tools_and_propagate_failures() -> TestResult {
+    let factory = CodeModeFactory::new(worker(), Limits::default()).await?;
+    let clone = factory.clone();
+    let value =
+        json!({"ok":false,"value":[null,true,1.5],"text":"雪\n'); raise Exception('data'); #"});
+    assert_eq!(
+        factory.run_pure("saved = input\nsaved", &value).await?,
+        value
+    );
+    assert!(matches!(
+        factory.run_pure("saved", &Value::Null).await,
+        Err(Error::Python(_))
+    ));
+    assert_eq!(
+        factory.run_pure("sum(input)", &json!([2, 3, 5])).await?,
+        json!(10)
+    );
+    for source in [
+        "read_value()",
+        "open('/etc/hosts').read()",
+        "1 / 0",
+        "def invalid(",
+        "(1, 2)",
+    ] {
+        assert!(
+            matches!(
+                factory.run_pure(source, &Value::Null).await,
+                Err(Error::Python(_))
+            ),
+            "{source}"
+        );
+    }
+    assert!(matches!(
+        factory.run_pure("input", &json!(u64::MAX)).await,
+        Err(Error::InputValue(_))
+    ));
+    let tool = factory.tool([])?;
+    factory.close().await;
+    assert!(matches!(
+        clone.run_pure("1", &Value::Null).await,
+        Err(Error::Closed)
+    ));
+    assert!(matches!(
+        tool.execute(&json!({"code":"1"})).await,
+        Err(Error::Closed)
+    ));
+    Ok(())
+}
+
 fn rejected(value: Result<Value, Error>) -> bool {
     value.is_err() || value.unwrap()["ok"] == false
 }
