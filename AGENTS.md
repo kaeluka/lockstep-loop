@@ -377,6 +377,45 @@ loading, compatibility policy, and Python/Rust differences.
 - [Verification](docs/verification.md#required-regression-coverage): required
   behavioral coverage and implementation evidence.
 
+### Optional Monty adapter
+
+`rust-monty/` is a separate Rust 1.98 workspace using Monty 1.7.0. It supplies a
+`CodeModeFactory` that captures an explicit allowlist of environment-bound
+`Tool<serde_json::Value>` implementations and returns an advertised `ToolSpec` plus
+a fallible async `execute` method. It is caller-side execution infrastructure, not
+a core state-machine dependency or a new history node kind. Keep the core crate
+and its toolchain independent. The synchronous/infallible convenience tool trait
+is not implemented, so transport failures need not become recorded observations.
+
+Each execution starts fresh in a separate worker process. Only captured tools are
+exposed; no mounts, ambient host access, persistent REPL or interpreter snapshots
+are used. Clock/PRNG settings are fixed, but Monty 1.7.0 still exposes process-dependent
+hashing/identity (for example `hash(list[int])`). The adapter is experimental and
+requires deterministic programs: it does not enforce stable observations for
+arbitrary model-generated Python. Do not advertise injected-name blacklists as a
+purity boundary; annotation evaluation, exception cleanup, and native methods can
+bypass them. A real-worker diagnostic reproduces hash variation across processes.
+Budgets cover sandbox memory/execution, suspensions, value/source sizes, and wall
+time; synchronous native callbacks remain trusted and cannot be forcibly preempted.
+Ordinary Python errors are typed JSON observations; infrastructure failures propagate.
+All intermediate host reads stay inside the tool unless its returned value exposes
+them: replay/refinement happens at the complete code-tool result, not each inner read.
+Native `SubagentTool` execution is not bridged into Python in this slice.
+
+`rust-monty/examples/codemode.rs` runs a full investigation with generated Python
+calling allowlisted tools over frozen synthetic source files. Default mode uses a
+scripted model with real sandbox execution and asserts 2/0/1 fresh requests for
+initial/identical/changed evidence. Explicit `--live` uses an example-local
+OpenRouter client (`AGENT_API_KEY` or the existing key file, `AGENT_MODEL` override),
+with no silent fallback; requests can cost money. It prints code/tool results and
+counters, keeps history only in memory, and uses native terminal assistant text.
+`examples/sandbox.rs` retains the simpler direct-tool demonstration. Neither example
+changes the core crate's dependencies or grants ambient filesystem access.
+
+Test this optional workspace separately (see `rust-monty/README.md`), including its
+explicitly ignored real-worker tests with an absolute `MONTY_BIN`. Core tests do
+not cover it. Do not claim tested sandbox capabilities from a codec-only test run.
+
 Development commands:
 - Python: `cd python && uv run pytest && uv run mypy src && uv run ruff check .`
 - Rust: `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`,

@@ -9,6 +9,9 @@ target/
 .mypy_cache/
 .ruff_cache/
 examples/
+# Optional Monty adapter examples.
+!rust-monty/examples/
+!rust-monty/examples/*.rs
 # Runnable Rust agent-file example and its example-only support modules.
 !rust/examples/
 rust/examples/*

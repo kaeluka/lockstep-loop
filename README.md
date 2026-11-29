@@ -67,6 +67,23 @@ cargo run -p lockstep-loop --example product_screening
 # Initial products share work; a matching new product uses 0 new LLM calls.
 ```
 
+## Optional code-mode execution
+
+[`rust-monty`](rust-monty/README.md) is a separate Rust adapter that wraps an
+explicit allowlist of environment-bound JSON tools into one `codemode` tool.
+Model-written Python runs in a fresh, resource-limited Monty worker, can call only
+those host tools, and returns a compact JSON observation. Replay reruns the whole
+program against the current environment; inner calls are not separate history
+checkpoints. The core engine and its dependencies are unchanged.
+
+The adapter uses Monty 1.7.0 and its own Rust 1.98 workspace/toolchain. Its
+[README](rust-monty/README.md) covers installation, permissions, limits, the async
+execution boundary, and real-worker tests. It is not built by the root workspace's
+normal test command. It is experimental: fixed clock/PRNG settings do not make
+all Monty programs replay-stable (notably process-dependent hashing/identity).
+Only deterministic programs satisfy the loop's stable-observation contract; see
+the adapter's documented limitation and reproducing diagnostic.
+
 ## What the library owns
 
 The core is a partition-refinement state machine—not a provider client, executor,
