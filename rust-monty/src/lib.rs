@@ -4,6 +4,9 @@
 //! The caller still executes lockstep's tool requests. This crate does not modify
 //! conversation semantics, group interpreters, or add a persistent REPL.
 mod codec;
+mod host;
+
+pub use host::{HostFuture, HostLimits};
 
 use lockstep_loop::{Tool, ToolSpec};
 use monty_pool::{
@@ -25,8 +28,9 @@ use std::{
     time::Duration,
 };
 
-/// Independent of the loop's assistant-turn budget. Host callbacks remain trusted,
-/// synchronous Rust: a blocking callback cannot be preempted by these deadlines.
+/// Independent of the loop's assistant-turn budget. Host callbacks remain trusted
+/// Rust: a blocking synchronous callback or future poll cannot be preempted by
+/// these deadlines.
 #[derive(Clone, Debug)]
 pub struct Limits {
     pub memory_bytes: usize,
@@ -37,6 +41,8 @@ pub struct Limits {
     pub suspensions: usize,
     pub execution_time: Duration,
     /// Whole invocation deadline, including pool checkout and host round trips.
+    /// `run_with_host` excludes time inside the async host callback, but charges
+    /// all active segments (including checkout, dump, terminate and restore).
     /// Checked between synchronous host callbacks, not inside them.
     pub wall_time: Duration,
 }
@@ -63,6 +69,8 @@ pub enum Error {
     Deadline,
     #[error("code-mode limit exceeded: {0}")]
     Limit(&'static str),
+    #[error("host callback failed: {0}")]
+    Host(String),
     #[error("host tool {0:?} panicked")]
     HostPanic(String),
     #[error("host tool returned an unsupported JSON value: {0}")]
@@ -82,11 +90,25 @@ pub struct CodeModeFactory {
     pool: Arc<Pool>,
     limits: Limits,
     closed: Arc<AtomicBool>,
+    host_retained_state: Arc<tokio::sync::Semaphore>,
+    host_limits: HostLimits,
 }
 impl CodeModeFactory {
     /// `worker` must be an explicitly selected, trusted Monty 1.7.0 executable.
     /// No PATH lookup, remote execution, filesystem mounts, or host OS handlers.
     pub async fn new(worker: impl AsRef<Path>, limits: Limits) -> Result<Self, Error> {
+        Self::new_with_host_limits(worker, limits, HostLimits::default()).await
+    }
+
+    /// Configure worker capacity and temporary suspended-state admission
+    /// independently of interpreter limits. The immutable policy and its
+    /// capacities are shared by all clones. Workers are always created lazily.
+    pub async fn new_with_host_limits(
+        worker: impl AsRef<Path>,
+        limits: Limits,
+        host_limits: HostLimits,
+    ) -> Result<Self, Error> {
+        host_limits.validate()?;
         let worker = worker.as_ref();
         if !worker.is_absolute() || !worker.is_file() {
             return Err(Error::Configuration(
@@ -104,7 +126,7 @@ impl CodeModeFactory {
         }
         let mut config = PoolConfig::subprocess(worker);
         config.min_processes = 0;
-        config.max_processes = 4;
+        config.max_processes = host_limits.max_processes;
         config.max_checkouts_per_worker = Some(1);
         config.checkout_timeout = Some(limits.wall_time);
         config.request_timeout = Some(limits.wall_time);
@@ -115,7 +137,17 @@ impl CodeModeFactory {
             pool: Arc::new(Pool::new(config).await?),
             limits,
             closed: Arc::new(AtomicBool::new(false)),
+            host_retained_state: Arc::new(tokio::sync::Semaphore::new(
+                host_limits.retained_state_bytes,
+            )),
+            host_limits,
         })
+    }
+
+    /// Worker and temporary-state policy. Capacities are shared across clones;
+    /// this accessor does not report current usage.
+    pub fn host_limits(&self) -> &HostLimits {
+        &self.host_limits
     }
 
     /// Wrap an explicit allowlist of ordinary, environment-bound JSON tools.

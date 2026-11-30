@@ -82,6 +82,141 @@ agent/history abstraction. The higher-level framework supplies typed contracts,
 scheduling, and provenance. `close()` prevents future executions through every
 clone and closes the shared pool; call it after in-flight executions finish.
 
+### Async host-callback programs
+
+```rust,no_run
+use lockstep_loop_monty::{CodeModeFactory, Error, HostFuture};
+use serde_json::{Value, json};
+
+# async fn example(factory: &CodeModeFactory) -> Result<(), Error> {
+let result = factory.run_with_host(
+    "answer = child(question=input['question'])\nanswer['value']",
+    &json!({"question": "What is 6 * 7?"}),
+    &["child".into()],
+    |name, arguments| -> HostFuture {
+        // The name is borrowed only for this call; own anything the future needs.
+        let name = name.to_owned();
+        Box::pin(async move {
+            // Await an application agent here, using arguments as its input.
+            assert_eq!(name, "child");
+            assert!(arguments["question"].is_string());
+            Ok(json!({"value": 42}))
+        })
+    },
+).await?;
+assert_eq!(result, json!(42));
+# Ok(()) }
+```
+
+Exact API:
+
+```rust,ignore
+pub type HostFuture = Pin<Box<dyn Future<Output = Result<Value, Error>> + Send + 'static>>;
+pub async fn run_with_host(
+    &self,
+    source: &str,
+    input: &Value,
+    functions: &[String],
+    host: impl FnMut(&str, Value) -> HostFuture + Send,
+) -> Result<Value, Error>;
+```
+
+`Value` is `serde_json::Value`. The callback itself may borrow invocation-local
+state; each returned future must own its captures (`'static`). Python uses ordinary
+function calls, **not Python `await`**; the Rust driver asynchronously awaits the
+callback. Functions use the same kwargs/single-dict codec as codemode. Names must
+be unique ASCII identifiers beginning with a letter, excluding Python keywords
+and reserved `input`. Only the explicit allowlist is dispatched; there are no
+implicit orchestration functions, mounts, or OS handlers. The host validates its
+own argument schemas. Invalid argument shapes raise catchable Python `TypeError`
+without calling the host. Host errors (including `Error::Host(String)`), host
+construction/poll panics, invalid host results and infrastructure errors fail the
+invocation, not a catchable Python call. Unhandled Python errors and unsupported
+final values also return `Err`. Success is raw JSON, including ordinary dicts with
+`ok`/`value` keys, never a tool-result envelope.
+
+Before every valid host callback, the driver dumps the **current trusted VM**,
+reserves retained-state capacity, then terminates/releases its checkout **before
+even constructing the host future**.
+After that future succeeds, it checks out a fresh worker, restores that exact
+suspension and resumes it once with the result. It does not feed the source again,
+redispatch the restored call, or retry on failure. Python locals, aliases, call
+stack and PRNG state survive. This permits recursive Python-agent calls deeper
+than the configured worker capacity without holding workers while awaiting children.
+
+Dumps are private, invocation-local scheduling state, never returned, accepted
+from callers, persisted, or replayed across environments. Dropping the invocation
+drops its dump and owned host future and discards any active checkout. No callback
+or execution tasks are detached. Host code remains trusted: cancellation cannot
+preempt a blocking Rust poll or undo host effects. The caller supplies any host
+wait timeout, recursion/agent budgets and aggregate concurrency/memory bounds;
+there is no timeout while awaiting a child.
+
+Factory clones share an encoded retained-state reservation budget configured by
+`HostLimits::retained_state_bytes` (default **64 MiB**), used only by `run_with_host`.
+Each pending callback
+reserves `dump.len() + 2 * Limits::value_bytes`: the actual encoded dump and one
+full allowance each for the retained comparison arguments and callback result.
+Reservations are acquired atomically **without waiting**, before host dispatch;
+exhaustion or arithmetic overflow returns `Error::Limit("retained state bytes")`.
+Waiting for a suspended parent to free capacity could deadlock recursive calls.
+The owned reservation remains held during the callback, result validation, checkout
+and restore/resume, then releases via RAII on resume, error, panic or cancellation.
+Independent factories have independent budgets.
+
+This is an encoded-state admission bound, **not an exact heap or OS memory bound**.
+It does not account for callback-owned state (including the dispatched argument
+copy), JSON/VM object representation overhead, source/configuration or transient
+transport/codec allocations. In particular, a dump is received and size-checked
+before reservation admission, and a trusted callback may allocate an oversized
+result before the codec rejects it. Applications still need broader resource
+controls for host callbacks and aggregate process memory.
+
+Interpreter limits use `Limits`; worker capacity and temporary suspended-state limits
+use `HostLimits`.
+`CodeModeFactory::new(worker, limits)` supplies `HostLimits::default()`. To choose
+another policy, use `CodeModeFactory::new_with_host_limits(worker, limits, host_limits)`;
+`factory.host_limits()` exposes the immutable policy. Clones share both policy and
+capacity. All host limits must be nonzero, and retained capacity must fit the
+semaphore representation (the smaller of `u32::MAX` and Tokio's `MAX_PERMITS`).
+Snapshot and capacity bounds are independent: a policy may deliberately allow fewer
+than the largest possible suspension, which then fails admission without dispatch.
+
+```rust,no_run
+use lockstep_loop_monty::{CodeModeFactory, Error, HostLimits, Limits};
+# async fn configure(worker: &std::path::Path) -> Result<(), Error> {
+let policy = HostLimits {
+    max_processes: 2,
+    snapshot_bytes: 2 * 1024 * 1024,
+    retained_state_bytes: 16 * 1024 * 1024,
+};
+let factory = CodeModeFactory::new_with_host_limits(worker, Limits::default(), policy).await?;
+assert_eq!(*factory.host_limits(), policy);
+factory.close().await;
+# Ok(()) }
+```
+
+Defaults and semantics:
+
+| Resource | `run_with_host` default / semantics |
+| --- | --- |
+| Worker processes | 4 (`HostLimits::max_processes`), shared across clones; created lazily with no minimum idle workers |
+| Worker memory | 64 MiB, retained as a ceiling across restores |
+| Source | 64 KiB |
+| Each input/argument/result/final JSON value | 256 KiB compact encoded JSON; depth 32, signed i64 integers, finite floats |
+| Suspensions | 100 across the entire invocation, including denied calls/name lookups; restored announcements do not count again |
+| Python stack | 100 frames |
+| VM execution | 2 seconds cumulative active interpreter execution, preserved by Monty dumps (the existing pool uses the active wall clock, not CPU-only accounting) |
+| Active wall time | 10 seconds cumulatively across validation, checkout, execution, codec, dump, termination and restore; excludes callback construction/polling/waiting, including child-agent time |
+| Retained VM dump | **4 MiB** (`HostLimits::snapshot_bytes`); oversize dumps fail before host dispatch |
+| Factory-wide retained state | **64 MiB** (`HostLimits::retained_state_bytes`), shared across clones; dump bytes + two configured JSON-value allowances per pending callback; fail-fast admission |
+| Worker-frame decode allocation | 8 MiB, in addition to Monty's transport frame bounds; not a bound on all host allocations |
+
+A new checkout does not replenish any invocation limit. Existing codemode and
+`run_pure` behavior is unchanged, including their whole-invocation wall deadlines.
+The nondeterminism caveat below applies to restored programs too: do not use
+process-dependent hashing/identity as evidence.
+
 ### Python interface and result contract
 
 - Each supplied tool is a Python global function with the same name. Names must be
@@ -106,9 +241,11 @@ clone and closes the shared pool; call it after in-flight executions finish.
 
 ## Isolation, resources, and replay
 
-Every call uses a **fresh interpreter session in a fresh worker process**, never
-an in-process VM, persistent REPL, restored dump, or shared interpreter state.
-The pool is shared (up to four workers), but sessions and environment bindings are
+Every invocation starts a **fresh interpreter session in a fresh worker process**,
+never an in-process VM, persistent REPL, or state from another invocation.
+Only `run_with_host` restores its own transient VM dumps while scheduling host
+callbacks, as described above; codemode and `run_pure` do not restore dumps.
+The pool is shared (up to `HostLimits::max_processes`, default four workers), but sessions and environment bindings are
 not. No filesystem mounts, host imports, environment-variable access, network,
 process spawning, or arbitrary host-object methods are exposed. OS calls are
 denied. Clocks are fixed at Unix epoch in UTC; random initialization is seeded
@@ -140,9 +277,10 @@ are separate from lockstep's assistant-turn budget. Denied calls and unresolved
 names consume suspension allowance too.
 
 **Host Rust callbacks are still trusted application code.** They must be bounded,
-read-only, and return stable observations. They execute synchronously: deadlines
-cannot preempt a stuck callback, undo its effects, or prevent the callback itself
-from allocating too much memory. Worker isolation does not sandbox your callbacks.
+read-only, and return stable observations. Codemode callbacks execute synchronously;
+`run_with_host` callbacks are asynchronously awaited. Deadlines cannot preempt a
+stuck synchronous callback/future poll, undo its effects, or prevent the callback
+itself from allocating too much memory. Worker isolation does not sandbox your callbacks.
 Monty supplies a language-level capability boundary and process crash isolation,
 not an OS/container security policy. Use stronger deployment isolation where needed.
 
@@ -217,7 +355,7 @@ cargo test                       # codec/config tests; no worker needed
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 RUSTDOCFLAGS='-D warnings' cargo doc --no-deps
-MONTY_BIN=/absolute/path/to/monty cargo test --test worker -- --ignored
+MONTY_BIN=/absolute/path/to/monty cargo test --test worker --test host -- --ignored
 cargo test --example codemode
 cargo test --example prompt_probe         # Unit tests only; no API requests
 MONTY_BIN=/absolute/path/to/monty cargo test --example codemode -- --ignored
@@ -228,6 +366,12 @@ Real-worker tests are explicitly ignored in the default suite, not silently
 skipped. They cover permissions, argument validation, fresh state, deterministic
 clock/random configuration, resources, cancellation, host panic, environment
 isolation, and `3 / 0 / 1` fresh model requests across fresh/replayed/changed evidence.
-They use model stand-ins and make no paid model requests. Passing those selected
+`tests/host.rs` additionally covers concurrent nested calls beyond pool capacity,
+state/alias/stack/PRNG preservation and callback-once behavior, failures and panics,
+cancellation, host-wait exclusion, cumulative active/VM time, suspension/memory
+limits across restores, bounded dumps, shared retained-state exhaustion without
+waiting, and reservation release on resume/failure/cancellation. They use model
+stand-ins and make no
+paid model requests. Passing those selected
 programs does not establish purity for arbitrary Python; the separately named
 process-hashing diagnostic intentionally demonstrates the current limitation.
