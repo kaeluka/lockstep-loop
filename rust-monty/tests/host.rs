@@ -177,6 +177,44 @@ async fn state_aliases_call_stack_and_callback_once_survive_restore() -> TestRes
 
 #[tokio::test]
 #[ignore = "requires native Monty 1.7.0"]
+async fn tuple_and_integer_key_serialization_preserves_original_vm_values_across_restore()
+-> TestResult {
+    let factory = CodeModeFactory::new(worker(), Limits::default()).await?;
+    let mut received = Vec::new();
+    let result = factory.run_with_host(
+        "lines = ['alpha', 'beta']\nnumbered = list(enumerate(lines, 1))\nmapping = {i: line for i, line in enumerate(lines, 1)}\nresult = host(numbered=numbered, mapping=mapping)\n{'result': result, 'tuple_still_tuple': isinstance(numbered[0], tuple), 'integer_key_still_integer': 1 in mapping, 'nested': (mapping, numbered)}",
+        &Value::Null,
+        &["host".into()],
+        |name, value| {
+            received.push(value.clone());
+            echo(name, value)
+        },
+    ).await?;
+    let normalized =
+        json!({"numbered":[[1,"alpha"],[2,"beta"]],"mapping":{"1":"alpha","2":"beta"}});
+    assert_eq!(received.as_slice(), std::slice::from_ref(&normalized));
+    assert_eq!(
+        result,
+        json!({"result":normalized,"tuple_still_tuple":true,"integer_key_still_integer":true,"nested":[{"1":"alpha","2":"beta"},[[1,"alpha"],[2,"beta"]]]})
+    );
+    for source in [
+        "host(value={1: 'integer', '1': 'string'})",
+        "host(value={'nested': ( {1: 'integer', '1': 'string'}, )})",
+        "host(value={True: 'boolean key'})",
+        "host(value={(1, 2): 'tuple key'})",
+    ] {
+        let error = factory
+            .run_with_host(source, &Value::Null, &["host".into()], no_host)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::Python(_)), "{source}: {error:?}");
+    }
+    factory.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires native Monty 1.7.0"]
 async fn allowlist_codec_errors_and_ambient_access() -> TestResult {
     let factory = CodeModeFactory::new(worker(), Limits::default()).await?;
     for names in [
@@ -198,7 +236,6 @@ async fn allowlist_codec_errors_and_ambient_access() -> TestResult {
         "unknown()",
         "host(1)",
         "host({}, x=1)",
-        "host(x=(1,2))",
         "open('/etc/passwd').read()",
         "import os\nos.getenv('HOME')",
         "import socket",
@@ -207,7 +244,6 @@ async fn allowlist_codec_errors_and_ambient_access() -> TestResult {
         "import time\ntime.sleep(1)",
         "def invalid(",
         "1 / 0",
-        "(1,2)",
         "float('nan')",
         "2**100",
     ] {

@@ -73,7 +73,7 @@ infrastructure `Err`s to your driver; do not turn worker crashes into cached fac
 `input` into a fresh worker, without any host functions or ambient capabilities.
 Its JSON-compatible last expression is returned directly; Python errors and
 unsupported results are `Err`, not successful error-valued observations. Input is
-transferred through the strict JSON codec, never interpolated into source. All
+transferred through the bounded JSON codec, never interpolated into source. All
 existing limits and the determinism caveat below still apply. A returned dict
 containing `ok`/`value` keys is ordinary data, not a control envelope.
 
@@ -227,9 +227,18 @@ process-dependent hashing/identity as evidence.
 - Arguments are checked against each supplied JSON schema **before** calling Rust.
   Invalid arguments raise a Python `TypeError`; the script can catch it.
 - The last expression is the result. `print()` output is discarded.
-- Values are JSON-compatible null, bool, signed-i64 integers, finite floats,
-  strings, lists, and string-key dictionaries, capped at depth 32. Unsupported
-  Python values, cycles, and lossy conversions are rejected, not `repr`-encoded.
+- Values serialize to JSON null, bool, signed-i64 integers, finite floats, strings,
+  arrays and objects, capped at depth 32. Python lists and tuples become arrays;
+  dictionary string keys stay strings and signed-i64 integer keys become decimal
+  strings. This applies recursively to observations, final values and dictionaries
+  inside tool arguments. For example, `list(enumerate(['a'], 1))` becomes `[[1,"a"]]`
+  and `{1: 'a'}` becomes `{"1":"a"}`. The VM's original tuples/keys are not mutated.
+- Colliding converted keys (such as `{1: 'a', '1': 'b'}`) fail instead of overwriting
+  data. Keyword argument names must still be strings. Other key types, unsupported
+  objects, cycles, nonfinite numbers and out-of-range integers are rejected rather
+  than coerced through arbitrary `str()`/`repr()`. Input arriving from JSON remains
+  lists and string-key dictionaries. Type authenticity and encoded byte/depth
+  bounds apply before a value is exposed to its host consumer.
 - Successful execution returns `{ "ok": true, "value": ... }`. Ordinary Python
   exceptions and invalid result types return bounded `{ "ok": false, "error":
   "...", "truncated": false }` observations that a model can use to revise code.

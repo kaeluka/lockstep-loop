@@ -1,4 +1,7 @@
-//! Strict, size-bounded JSON at the Monty boundary.
+//! Size-bounded JSON at the Monty boundary.
+//!
+//! Python tuples serialize as arrays and signed-i64 dictionary integer keys as
+//! decimal strings. Ambiguous converted keys and unsupported values are rejected.
 //!
 //! Depth counts nested containers (at most 32); scalar leaves add no depth.
 //! Byte limits count compact serde_json encoding, including escaping and UTF-8.
@@ -14,7 +17,7 @@ use serde_json::{Map, Number, Value};
 const MAX_DEPTH: usize = 32;
 const TOO_LARGE: &str = "encoded JSON exceeds byte limit";
 const TOO_DEEP: &str = "JSON exceeds nesting limit of 32 (or contains a cycle)";
-const UNSUPPORTED: &str = "Python value is not an exact JSON value";
+const UNSUPPORTED: &str = "Python value is not JSON serializable";
 
 /// Counts bytes without ever allocating an encoded JSON buffer.
 struct Budget {
@@ -142,10 +145,12 @@ pub(crate) fn to_json(value: ObjectRef<'_>, max_bytes: usize) -> Result<Value, S
 fn checked(value: ObjectRef<'_>, budget: &mut Budget, depth: usize) -> Result<Value, String> {
     let (json, witness) = decode(value, budget, depth)?;
     // type_name() is not a type discriminator: a class instance can be named
-    // "dict" (and pairs() also exposes class attributes). Compare with an exact
-    // JSON-shaped Monty value, preserving dictionary insertion order. Equality
-    // here is Monty's structural equality, not execution of Python __eq__.
-    // The witness is bounded by the same byte/depth budget as the JSON result.
+    // "dict" (and pairs() also exposes class attributes). Compare with a witness
+    // retaining the ORIGINAL Python container/key types and dictionary order,
+    // even when their JSON representation differs (tuple/array, integer/string
+    // key). Equality is Monty's structural equality, not Python __eq__. This
+    // rejects class instances masquerading as supported builtins. The witness
+    // traversal has the same byte/depth admission as the normalized JSON value.
     if value != witness.as_ref() {
         return Err(UNSUPPORTED.to_owned());
     }
@@ -188,7 +193,7 @@ fn decode(
             budget.string(value)?;
             Ok((Value::String(value.to_owned()), MontyObject::string(value)))
         }
-        "list" => {
+        "list" | "tuple" => {
             budget.container(depth)?;
             let values = value.items().ok_or_else(|| UNSUPPORTED.to_owned())?;
             let mut json = Vec::new();
@@ -199,14 +204,19 @@ fn decode(
                 json.push(value);
                 witness.push(exact);
             }
-            Ok((Value::Array(json), MontyObject::list(witness)))
+            let witness = if value.type_name() == "tuple" {
+                MontyObject::tuple(witness)
+            } else {
+                MontyObject::list(witness)
+            };
+            Ok((Value::Array(json), witness))
         }
         "dict" => {
             budget.container(depth)?;
             let pairs = value.pairs().ok_or_else(|| UNSUPPORTED.to_owned())?;
-            decode_pairs(pairs, budget, depth)
+            decode_pairs(pairs, budget, depth, true)
         }
-        // Includes cycle placeholders, tuples, sets, bytes, Decimal, paths,
+        // Includes cycle placeholders, sets, bytes, Decimal, paths,
         // classes, functions and repr-only values. Actual back edges, if ever
         // exposed, terminate at the depth bound; never use repr/to_owned here.
         _ => Err(UNSUPPORTED.to_owned()),
@@ -218,22 +228,41 @@ fn decode_pairs<'a>(
     pairs: impl IntoIterator<Item = (ObjectRef<'a>, ObjectRef<'a>)>,
     budget: &mut Budget,
     depth: usize,
+    allow_integer_keys: bool,
 ) -> Result<(Value, MontyObject), String> {
     let mut json = Map::new();
     let mut witness = Vec::new();
     for (index, (key, value)) in pairs.into_iter().enumerate() {
         budget.separator(index)?;
-        let key = key
-            .as_str()
-            .ok_or_else(|| "JSON object keys must be strings".to_owned())?;
-        budget.string(key)?;
+        let (key, original_key) = match key.type_name() {
+            "str" => {
+                let key = key.as_str().ok_or_else(|| UNSUPPORTED.to_owned())?;
+                budget.string(key)?;
+                (key.to_owned(), MontyObject::string(key))
+            }
+            "int" if allow_integer_keys => {
+                let integer = key.as_int().ok_or_else(|| {
+                    "Python dictionary integer key is outside signed i64 range".to_owned()
+                })?;
+                // Formatting an i64 is bounded independently of untrusted input.
+                let key = integer.to_string();
+                budget.string(&key)?;
+                (key, MontyObject::int(integer))
+            }
+            _ if allow_integer_keys => {
+                return Err(
+                    "Python dictionary keys must be strings or signed-i64 integers".to_owned(),
+                );
+            }
+            _ => return Err("Python keyword argument names must be strings".to_owned()),
+        };
         budget.take(1)?;
-        if json.contains_key(key) {
-            return Err("duplicate JSON object key".to_owned());
+        if json.contains_key(&key) {
+            return Err("duplicate JSON object key after conversion".to_owned());
         }
         let (value, exact) = decode(value, budget, depth + 1)?;
-        json.insert(key.to_owned(), value);
-        witness.push((MontyObject::string(key), exact));
+        json.insert(key, value);
+        witness.push((original_key, exact));
     }
     Ok((Value::Object(json), MontyObject::dict(witness)))
 }
@@ -247,8 +276,8 @@ pub(crate) fn arguments(args: &CallArgs, max_bytes: usize) -> Result<Value, Stri
                 remaining: max_bytes,
             };
             budget.container(0)?;
-            let (json, witness) = decode_pairs(keywords, &mut budget, 0)?;
-            // Check each original value against the JSON-only witness; a call
+            let (json, witness) = decode_pairs(keywords, &mut budget, 0, false)?;
+            // Check each original value against the type-preserving witness; a call
             // itself has no ObjectRef with which to compare the whole mapping.
             let exact = witness
                 .as_ref()
@@ -320,12 +349,166 @@ mod tests {
     }
 
     #[test]
+    fn tuples_and_integer_keys_normalize_recursively_with_exact_byte_budgets() {
+        let python = MontyObject::tuple([
+            MontyObject::dict([
+                (
+                    MontyObject::int(-2),
+                    MontyObject::tuple([MontyObject::string("雪\n"), MontyObject::int(3)]),
+                ),
+                (
+                    MontyObject::string("plain"),
+                    MontyObject::list([MontyObject::tuple([])]),
+                ),
+            ]),
+            MontyObject::tuple([MontyObject::bool(true), MontyObject::none()]),
+        ]);
+        let expected = json!([{"-2":["雪\n",3],"plain":[[]]},[true,null]]);
+        let bytes = serde_json::to_vec(&expected).unwrap().len();
+        assert_eq!(to_json(python.as_ref(), bytes).unwrap(), expected);
+        assert!(to_json(python.as_ref(), bytes - 1).is_err());
+        assert_eq!(
+            python.type_name(),
+            "tuple",
+            "conversion must not mutate Python values"
+        );
+        let decoded_back = from_json(&expected, bytes).unwrap();
+        assert_eq!(
+            decoded_back.type_name(),
+            "list",
+            "JSON input has JSON-native types"
+        );
+        assert_eq!(to_json(decoded_back.as_ref(), bytes).unwrap(), expected);
+
+        for number in [i64::MIN, 0, i64::MAX] {
+            let python = MontyObject::dict([(MontyObject::int(number), MontyObject::none())]);
+            let expected = json!({number.to_string():null});
+            let bytes = serde_json::to_vec(&expected).unwrap().len();
+            assert_eq!(to_json(python.as_ref(), bytes).unwrap(), expected);
+            assert!(to_json(python.as_ref(), bytes - 1).is_err());
+        }
+        let distinct = MontyObject::dict([
+            (MontyObject::int(1), MontyObject::int(2)),
+            (MontyObject::string("01"), MontyObject::int(3)),
+        ]);
+        assert_eq!(
+            to_json(distinct.as_ref(), 128).unwrap(),
+            json!({"1":2,"01":3})
+        );
+    }
+
+    #[test]
+    fn converted_key_collisions_are_rejected_in_either_order_and_when_nested() {
+        for number in [i64::MIN, 0, 1, i64::MAX] {
+            for reverse in [false, true] {
+                let mut pairs = vec![
+                    (MontyObject::int(number), MontyObject::string("integer")),
+                    (
+                        MontyObject::string(number.to_string()),
+                        MontyObject::string("string"),
+                    ),
+                ];
+                if reverse {
+                    pairs.reverse();
+                }
+                let python = MontyObject::dict(pairs);
+                assert!(
+                    to_json(python.as_ref(), 1024)
+                        .unwrap_err()
+                        .contains("duplicate JSON object key")
+                );
+                let nested = MontyObject::tuple([python.clone()]);
+                assert!(
+                    to_json(nested.as_ref(), 1024)
+                        .unwrap_err()
+                        .contains("duplicate JSON object key")
+                );
+                let positional = CallArgs::from(vec![python.clone()]);
+                assert!(
+                    arguments(&positional, 1024)
+                        .unwrap_err()
+                        .contains("duplicate JSON object key")
+                );
+                let mut keywords = CallArgs::new();
+                keywords.push_kwarg("value", python);
+                assert!(
+                    arguments(&keywords, 1024)
+                        .unwrap_err()
+                        .contains("duplicate JSON object key")
+                );
+            }
+        }
+        for integer in ["9223372036854775808", "-9223372036854775809"] {
+            let python = MontyObject::dict([(
+                MontyObject::bigint(integer.parse().unwrap()),
+                MontyObject::none(),
+            )]);
+            assert!(
+                to_json(python.as_ref(), 1024)
+                    .unwrap_err()
+                    .contains("outside signed i64 range")
+            );
+        }
+    }
+
+    #[test]
+    fn argument_values_use_the_same_normalization_without_converting_keyword_names() {
+        let nested = MontyObject::dict([(
+            MontyObject::int(7),
+            MontyObject::tuple([MontyObject::int(1), MontyObject::string("x")]),
+        )]);
+        let mut keywords = CallArgs::new();
+        keywords.push_kwarg("value", nested.clone());
+        let positional = CallArgs::from(vec![MontyObject::dict([(
+            MontyObject::string("value"),
+            nested,
+        )])]);
+        let expected = json!({"value":{"7":[1,"x"]}});
+        let bytes = serde_json::to_vec(&expected).unwrap().len();
+        for arguments_value in [keywords, positional] {
+            assert_eq!(arguments(&arguments_value, bytes).unwrap(), expected);
+            assert!(arguments(&arguments_value, bytes - 1).is_err());
+        }
+        let malformed_keywords =
+            CallArgs::from((vec![], vec![(MontyObject::int(7), MontyObject::int(1))]));
+        assert!(
+            arguments(&malformed_keywords, 1024)
+                .unwrap_err()
+                .contains("keyword argument names must be strings")
+        );
+        let integer_dict_argument = CallArgs::from(vec![MontyObject::dict([(
+            MontyObject::int(7),
+            MontyObject::tuple([MontyObject::int(1)]),
+        )])]);
+        assert_eq!(
+            arguments(&integer_dict_argument, 1024).unwrap(),
+            json!({"7":[1]})
+        );
+    }
+
+    #[test]
+    fn tuples_obey_depth_and_large_container_limits() {
+        let mut value = MontyObject::none();
+        for depth in 1..=MAX_DEPTH + 1 {
+            value = if depth % 2 == 0 {
+                MontyObject::dict([(MontyObject::int(0), value)])
+            } else {
+                MontyObject::tuple([value])
+            };
+            assert_eq!(to_json(value.as_ref(), 1024).is_ok(), depth <= MAX_DEPTH);
+        }
+        let oversized = MontyObject::tuple((0..1000).map(|_| MontyObject::int(0)));
+        assert!(to_json(oversized.as_ref(), 16).is_err());
+        let cyclic = MontyObject::tuple([MontyObject::cycle("(...)")]);
+        assert!(to_json(cyclic.as_ref(), 1024).is_err());
+    }
+
+    #[test]
     fn rejects_non_json_python_values() {
         let values = [
             MontyObject::float(f64::NAN),
             MontyObject::float(f64::INFINITY),
             MontyObject::float(f64::NEG_INFINITY),
-            MontyObject::tuple([MontyObject::int(1)]),
             MontyObject::set([MontyObject::int(1)]),
             MontyObject::frozenset([]),
             MontyObject::bytes(b"abc".to_vec()),
@@ -338,7 +521,10 @@ mod tests {
             MontyObject::cycle("[...]"),
             MontyObject::list([MontyObject::cycle("[...]")]),
             MontyObject::function("f", None),
-            MontyObject::dict([(MontyObject::int(1), MontyObject::none())]),
+            MontyObject::dict([(MontyObject::bool(true), MontyObject::none())]),
+            MontyObject::dict([(MontyObject::float(1.0), MontyObject::none())]),
+            MontyObject::dict([(MontyObject::none(), MontyObject::none())]),
+            MontyObject::dict([(MontyObject::tuple([]), MontyObject::none())]),
         ];
         for value in values {
             assert!(
@@ -353,7 +539,9 @@ mod tests {
     fn class_names_cannot_impersonate_json_types() {
         use monty_types::MontyUuid;
 
-        for name in ["NoneType", "bool", "int", "float", "str", "list", "dict"] {
+        for name in [
+            "NoneType", "bool", "int", "float", "str", "list", "tuple", "dict",
+        ] {
             let class = MontyObject::class_type(name, MontyUuid::from_u128(1), false, false, []);
             let instance = MontyObject::class_instance(
                 class,
@@ -365,6 +553,10 @@ mod tests {
             assert!(to_json(nested.as_ref(), 1024).is_err());
             let positional = CallArgs::from(vec![instance.clone()]);
             assert!(arguments(&positional, 1024).is_err());
+            let tuple = MontyObject::tuple([instance.clone()]);
+            assert!(to_json(tuple.as_ref(), 1024).is_err());
+            let key = MontyObject::dict([(instance.clone(), MontyObject::int(1))]);
+            assert!(to_json(key.as_ref(), 1024).is_err());
             let mut keywords = CallArgs::new();
             keywords.push_kwarg("value", instance);
             assert!(arguments(&keywords, 1024).is_err());
@@ -441,7 +633,7 @@ mod tests {
         let mut mixed = CallArgs::from(vec![MontyObject::dict([])]);
         mixed.push_kwarg("x", MontyObject::none());
         let mut invalid = CallArgs::new();
-        invalid.push_kwarg("x", MontyObject::tuple([]));
+        invalid.push_kwarg("x", MontyObject::set([]));
         let mut duplicate = CallArgs::new();
         duplicate.push_kwarg("x", MontyObject::int(1));
         duplicate.push_kwarg("x", MontyObject::int(2));

@@ -8,6 +8,10 @@ mod host;
 
 pub use host::{HostFuture, HostLimits};
 
+/// Stable wire-value semantics for capability documentation and cache compatibility.
+/// Tuples become arrays; signed-i64 dictionary keys become collision-checked strings.
+pub const JSON_ENCODING: &str = "python-json-v2";
+
 use lockstep_loop::{Tool, ToolSpec};
 use monty_pool::{
     Checkout, Pool, PoolConfig, PoolError, ReplConfig, ResumeValue, TurnEvent, on_print_sync,
@@ -228,8 +232,10 @@ impl CodeModeFactory {
              only on their inputs and tool results. Avoid hash(), id(), identity-sensitive \
              operations or other process-dependent behavior: this sandbox does not prove purity. No persistent \
              variables or asynchronous host functions. Integers must fit signed 64 bits; \
-             floats must be finite; dict keys must be strings; nested values are capped at \
-             depth 32. Results are {{ok:true,value:...}} or {{ok:false,error:...}} for Python \
+             floats must be finite; lists/tuples serialize as JSON arrays, and dictionary \
+             integer keys serialize as decimal strings (collisions are errors). Other \
+             dictionary key types are unsupported; keyword names remain strings. Nested \
+             values are capped at depth 32. Results are {{ok:true,value:...}} or {{ok:false,error:...}} for Python \
              errors. Limits: source {} bytes, each JSON value {} bytes, {} suspensions, \
              {} ms sandbox execution, {} ms total wall time, {} bytes sandbox memory. \
              Tool API (names, descriptions, JSON argument schemas): {}",

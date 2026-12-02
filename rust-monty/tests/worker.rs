@@ -59,7 +59,6 @@ async fn pure_programs_receive_data_without_tools_and_propagate_failures() -> Te
         "open('/etc/hosts').read()",
         "1 / 0",
         "def invalid(",
-        "(1, 2)",
     ] {
         assert!(
             matches!(
@@ -83,6 +82,74 @@ async fn pure_programs_receive_data_without_tools_and_propagate_failures() -> Te
         tool.execute(&json!({"code":"1"})).await,
         Err(Error::Closed)
     ));
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires the native Monty 1.7.0 worker"]
+async fn normal_python_sequences_and_integer_mappings_cross_the_json_boundary() -> TestResult {
+    let factory = CodeModeFactory::new(worker(), Limits::default()).await?;
+    for (source, expected) in [
+        ("(1, (2, 3))", json!([1, [2, 3]])),
+        (
+            "list(enumerate(['alpha', 'beta'], 1))",
+            json!([[1, "alpha"], [2, "beta"]]),
+        ),
+        (
+            "{i: line for i, line in enumerate(['alpha', 'beta'], 1)}",
+            json!({"1":"alpha","2":"beta"}),
+        ),
+        ("{0: (), -7: [(2, 3)]}", json!({"0":[],"-7":[[2,3]]})),
+    ] {
+        assert_eq!(
+            factory.run_pure(source, &Value::Null).await?,
+            expected,
+            "{source}"
+        );
+    }
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let echo: Arc<dyn Tool<Value>> = Arc::new(FunctionTool::new(
+        ToolSpec::new(
+            "echo",
+            "Echo normalized JSON data",
+            json!({"type":"object"}),
+        ),
+        move |value| {
+            count.fetch_add(1, Ordering::SeqCst);
+            value.clone()
+        },
+    ));
+    let tool = factory.tool([echo])?;
+    assert_eq!(
+        tool.execute(&json!({"code":"echo(value=list(enumerate(['a'], 1)))"}))
+            .await?["value"],
+        json!({"value":[[1,"a"]]})
+    );
+    assert_eq!(
+        tool.execute(&json!({"code":"echo({7: (2,3)})"})).await?["value"],
+        json!({"7":[2,3]})
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    for source in [
+        "{1: 'integer', '1': 'string'}",
+        "{'1': 'string', 1: 'integer'}",
+        "({'nested': {1: 'integer', '1': 'string'}},)",
+        "{2**100: 'large'}",
+        "{True: 'boolean key'}",
+        "echo(value={1: 'integer', '1': 'string'})",
+    ] {
+        assert!(
+            rejected(tool.execute(&json!({"code":source})).await),
+            "{source}"
+        );
+    }
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "bad keys must fail before callback dispatch"
+    );
+    factory.close().await;
     Ok(())
 }
 
@@ -175,7 +242,6 @@ async fn denies_ambient_capabilities_and_freezes_clock_and_prng() -> TestResult 
         "float('inf')",
         "2**100",
         "{1, 2}",
-        "(1, 2)",
         "a=[]\na.append(a)\na",
     ] {
         assert!(
