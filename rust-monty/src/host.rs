@@ -16,7 +16,7 @@ use monty_types::{
 use serde_json::Value;
 use tokio::{sync::OwnedSemaphorePermit, time::Instant};
 
-use crate::{CodeModeFactory, Error, codec, python_name, script_error};
+use crate::{CodeModeFactory, Error, codec, is_python_exception, python_name, script_error};
 
 /// An owned callback future. Clone/copy any borrowed function name or host state
 /// into the future. JSON arguments are owned; no borrowed VM objects escape.
@@ -87,7 +87,9 @@ impl CodeModeFactory {
     /// excluding keywords and `input`. Arguments use kwargs or one dict. No
     /// schemas are inferred; the host validates its own argument contracts.
     /// Returns the last expression as raw JSON; host/infrastructure/Python errors
-    /// propagate, without a tool envelope or automatic retry.
+    /// propagate, without a tool envelope or automatic retry. `Error::is_correctable`
+    /// identifies coding/request/value-volume failures that a caller may show to
+    /// its model. It does not convert native or infrastructure failures into data.
     ///
     /// `wall_time` is cumulative active time, including transport, checkout and
     /// snapshot work, excluding only callback construction/polling/waiting.
@@ -171,9 +173,9 @@ impl CodeModeFactory {
                 let restore = restore
                     .take()
                     .map(|(state, value)| {
-                        codec::from_json(&value, self.limits.value_bytes)
+                        codec::from_json_classified(&value, self.limits.value_bytes)
                             .map(|value| (state, value))
-                            .map_err(Error::HostValue)
+                            .map_err(Error::host_value)
                     })
                     .transpose()?;
                 let mut session = self.pool.checkout(&config).await?;
@@ -228,10 +230,7 @@ impl CodeModeFactory {
                 .ok_or(Error::Deadline)?;
             let segment = segment.map_err(|error| match error {
                 Error::Sandbox(PoolError::Runtime(ref exception))
-                    if !matches!(
-                        exception.exc_type(),
-                        ExcType::MemoryError | ExcType::TimeoutError
-                    ) =>
+                    if is_python_exception(exception) =>
                 {
                     Error::Python(
                         script_error(&exception.to_string(), self.limits.value_bytes)["error"]

@@ -213,11 +213,8 @@ async fn denies_ambient_capabilities_and_freezes_clock_and_prng() -> TestResult 
     let tool = factory.tool([])?;
     for code in [
         "open('/etc/passwd').read()",
-        "import os\nos.getenv('HOME')",
         "import socket",
         "import subprocess",
-        "import os\nos.urandom(8)",
-        "import time\ntime.sleep(1)",
         "missing_tool()",
         "import builtins\nbuiltins.hash(list[int])",
         "list[int].__hash__()",
@@ -230,6 +227,21 @@ async fn denies_ambient_capabilities_and_freezes_clock_and_prng() -> TestResult 
             false,
             "{code}"
         );
+    }
+    // These denied APIs use Monty's ambiguous RuntimeError class, also used
+    // for forced resource aborts. They must fail, not become correctable data.
+    for code in [
+        "import os\nos.getenv('HOME')",
+        "import os\nos.urandom(8)",
+        "import time\ntime.sleep(1)",
+    ] {
+        let error = tool.execute(&json!({"code":code})).await.unwrap_err();
+        assert!(
+            matches!(error, Error::Sandbox(monty_pool::PoolError::Runtime(ref exception))
+            if exception.exc_type() == monty_types::ExcType::RuntimeError),
+            "{error:?}"
+        );
+        assert!(!error.is_correctable());
     }
     let code = json!({"code":"import random, time\n[random.random(), random.Random().random(), time.time(), time.process_time()]"});
     let first = tool.execute(&code).await?;

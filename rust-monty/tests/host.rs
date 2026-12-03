@@ -237,11 +237,8 @@ async fn allowlist_codec_errors_and_ambient_access() -> TestResult {
         "host(1)",
         "host({}, x=1)",
         "open('/etc/passwd').read()",
-        "import os\nos.getenv('HOME')",
         "import socket",
         "import subprocess",
-        "import os\nos.urandom(1)",
-        "import time\ntime.sleep(1)",
         "def invalid(",
         "1 / 0",
         "float('nan')",
@@ -320,6 +317,135 @@ async fn allowlist_codec_errors_and_ambient_access() -> TestResult {
             .await,
         Err(Error::Closed)
     ));
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires native Monty 1.7.0"]
+async fn correctable_errors_end_the_program_without_retry_and_release_owned_state() -> TestResult {
+    let factory = CodeModeFactory::new(
+        worker(),
+        Limits {
+            value_bytes: 128,
+            ..Limits::default()
+        },
+    )
+    .await?;
+    let names = ["host".into()];
+    let calls = Arc::new(AtomicUsize::new(0));
+    for value in [json!("x".repeat(128)), {
+        let mut value = Value::Null;
+        for _ in 0..33 {
+            value = json!([value]);
+        }
+        value
+    }] {
+        let count = calls.clone();
+        let error = factory
+            .run_with_host(
+                "try:\n    host()\nexcept Exception:\n    pass\n42",
+                &Value::Null,
+                &names,
+                move |_, _| {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    let value = value.clone();
+                    Box::pin(async move { Ok(value) })
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::HostValueLimit(_)), "{error:?}");
+        assert!(error.is_correctable());
+        assert_eq!(
+            factory
+                .run_with_host("host(ok=True)", &Value::Null, &names, echo)
+                .await?,
+            json!({"ok":true})
+        );
+    }
+    let count = calls.clone();
+    let error = factory
+        .run_with_host(
+            "try:\n    host()\nexcept Exception:\n    pass\n42",
+            &Value::Null,
+            &names,
+            move |_, _| {
+                count.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Err(Error::HostRequest("argument must be a string".into())) })
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::HostRequest(_)), "{error:?}");
+    assert!(error.is_correctable());
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        3,
+        "no automatic callback retry"
+    );
+    assert_eq!(
+        factory
+            .run_with_host("host(ok=True)", &Value::Null, &names, echo)
+            .await?,
+        json!({"ok":true})
+    );
+    let error = factory
+        .run_with_host("42", &json!("x".repeat(128)), &[], no_host)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::InputValue(_)), "{error:?}");
+    assert!(
+        !error.is_correctable(),
+        "programs cannot repair their preflight input"
+    );
+    factory.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires native Monty 1.7.0"]
+async fn suspension_abort_and_ambiguous_runtime_errors_remain_fatal_in_both_paths() -> TestResult {
+    let factory = CodeModeFactory::new(
+        worker(),
+        Limits {
+            suspensions: 1,
+            ..Limits::default()
+        },
+    )
+    .await?;
+    for source in [
+        "for i in range(2):\n    try:\n        unknown()\n    except NameError:\n        pass",
+        "raise RuntimeError('user failure')",
+        "import os\nos.getenv('HOME')",
+        "import os\nos.urandom(1)",
+        "import time\ntime.sleep(1)",
+    ] {
+        for error in [
+            factory
+                .run_with_host(source, &Value::Null, &[], no_host)
+                .await
+                .unwrap_err(),
+            factory.run_pure(source, &Value::Null).await.unwrap_err(),
+        ] {
+            assert!(!error.is_correctable(), "{error:?}");
+            match error {
+                Error::Sandbox(PoolError::Runtime(exception)) => {
+                    assert_eq!(exception.exc_type(), ExcType::RuntimeError);
+                    // Upstream's forced AbortFeed has a traceback just like a
+                    // Python-raised RuntimeError; frames cannot establish origin.
+                    assert!(!exception.traceback().is_empty());
+                }
+                other => panic!("unexpected error: {other:?}"),
+            }
+        }
+    }
+    assert_eq!(
+        factory
+            .run_with_host("42", &Value::Null, &[], no_host)
+            .await?,
+        json!(42)
+    );
+    factory.close().await;
     Ok(())
 }
 
@@ -648,7 +774,7 @@ async fn limits_apply_across_restores_and_snapshot_size_is_bounded() -> TestResu
                 async { Ok(json!("x".repeat(129))) }
             ))
             .await,
-        Err(Error::HostValue(_))
+        Err(Error::HostValueLimit(_))
     ));
     assert!(matches!(
         factory

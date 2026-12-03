@@ -75,16 +75,43 @@ pub enum Error {
     Limit(&'static str),
     #[error("host callback failed: {0}")]
     Host(String),
+    /// A caller-identified invalid request, not an unforeseen callback failure.
+    #[error("invalid host request: {0}")]
+    HostRequest(String),
     #[error("host tool {0:?} panicked")]
     HostPanic(String),
     #[error("host tool returned an unsupported JSON value: {0}")]
     HostValue(String),
+    /// The callback succeeded, but its result exceeds JSON byte/depth admission.
+    #[error("host tool result exceeds JSON value limit: {0}")]
+    HostValueLimit(String),
     #[error("unsupported program input: {0}")]
     InputValue(String),
     #[error("Python program failed: {0}")]
     Python(String),
     #[error("Monty execution pool is closed")]
     Closed,
+}
+
+impl Error {
+    /// Whether a caller may expose this failure as feedback for a newly authored
+    /// program. This does not retry/resume the failed program or roll back host
+    /// effects. Unknown native errors, panics, input/configuration failures and
+    /// worker/shared-resource failures remain fatal. Callers must still respect
+    /// owned child failure scopes and their normal model-request budgets.
+    pub fn is_correctable(&self) -> bool {
+        matches!(
+            self,
+            Self::Python(_) | Self::HostRequest(_) | Self::HostValueLimit(_)
+        )
+    }
+
+    fn host_value(error: codec::EncodingError) -> Self {
+        match error {
+            codec::EncodingError::Limit(message) => Self::HostValueLimit(message),
+            codec::EncodingError::Unsupported(message) => Self::HostValue(message),
+        }
+    }
 }
 
 /// Shared local worker pool. Tools made by it bind their own environment-local
@@ -379,12 +406,7 @@ impl CodeModeTool {
         // On cancellation Drop requests worker termination; on normal paths await it.
         let _ = session.terminate().await;
         match result {
-            Err(Error::Sandbox(PoolError::Runtime(error)))
-                if !matches!(
-                    error.exc_type(),
-                    ExcType::MemoryError | ExcType::TimeoutError
-                ) =>
-            {
+            Err(Error::Sandbox(PoolError::Runtime(error))) if is_python_exception(&error) => {
                 Ok(script_error(&error.to_string(), limits.value_bytes))
             }
             other => other,
@@ -437,8 +459,11 @@ impl CodeModeTool {
                                 }))
                                 .map_err(|_| Error::HostPanic(function_name))?;
                                 ResumeValue::Return(
-                                    codec::from_json(&result, self.factory.limits.value_bytes)
-                                        .map_err(Error::HostValue)?,
+                                    codec::from_json_classified(
+                                        &result,
+                                        self.factory.limits.value_bytes,
+                                    )
+                                    .map_err(Error::host_value)?,
                                 )
                             }
                             Ok(_) => ResumeValue::Error(MontyException::new(
@@ -482,6 +507,17 @@ fn script_error(message: &str, max_bytes: usize) -> Value {
         end -= 1;
     }
     json!({"ok":false, "error":&message[..end], "truncated":end < message.len()})
+}
+
+/// Monty 1.7 also uses RuntimeError for protocol/frame failures and forced
+/// suspension-budget aborts. The latter even has Python frames. Its public error
+/// does not carry a reliable origin discriminator, so keep this ambiguous class
+/// fatal rather than parsing diagnostic text or weakening upstream resource limits.
+fn is_python_exception(exception: &MontyException) -> bool {
+    !matches!(
+        exception.exc_type(),
+        ExcType::MemoryError | ExcType::TimeoutError | ExcType::RuntimeError
+    )
 }
 
 fn python_name(name: &str) -> bool {
@@ -582,6 +618,90 @@ mod tests {
         assert_eq!(a.parameters["required"], json!(["code"]));
         assert_eq!(a.parameters["additionalProperties"], false);
         factory.close().await;
+    }
+
+    #[test]
+    fn ambiguous_runtime_errors_from_transport_and_protocol_stay_fatal() {
+        // Same typed form used by monty-pool for oversized request frames and
+        // monty-proto::worker::protocol_violation. Text cannot grant recovery.
+        for message in [
+            "request frame is too large",
+            "protocol violation",
+            "ordinary-looking error",
+        ] {
+            let error = MontyException::new(ExcType::RuntimeError, Some(message.into()));
+            assert!(error.traceback().is_empty());
+            assert!(!is_python_exception(&error));
+        }
+        assert!(is_python_exception(&MontyException::new(
+            ExcType::SyntaxError,
+            None
+        )));
+    }
+
+    #[test]
+    fn correction_classification_uses_variants_not_error_text() {
+        for error in [
+            Error::Python("NameError: missing".into()),
+            Error::HostRequest("invalid argument shape".into()),
+            Error::HostValueLimit("encoded JSON exceeds byte limit".into()),
+        ] {
+            assert!(error.is_correctable(), "{error:?}");
+        }
+        for error in [
+            Error::Host("Python program failed: invalid argument shape".into()),
+            Error::HostPanic("host".into()),
+            Error::HostValue("encoded JSON exceeds byte limit".into()),
+            Error::InputValue("encoded JSON exceeds byte limit".into()),
+            Error::Configuration("invalid argument shape".into()),
+            Error::Limit("source bytes"),
+            Error::Limit("retained state bytes"),
+            Error::Deadline,
+            Error::Closed,
+            Error::Sandbox(PoolError::Runtime(MontyException::new(
+                ExcType::MemoryError,
+                None,
+            ))),
+            Error::Sandbox(PoolError::Runtime(MontyException::new(
+                ExcType::TimeoutError,
+                None,
+            ))),
+        ] {
+            assert!(!error.is_correctable(), "{error:?}");
+        }
+    }
+
+    #[test]
+    fn encoded_host_value_limits_are_distinct_from_unsupported_values() {
+        for (value, bytes) in [
+            (json!("large"), 4),
+            (json!("\n"), 3),
+            (json!("界"), 4),
+            (json!([null]), 5),
+            (json!({}), 1),
+        ] {
+            let error =
+                Error::host_value(codec::from_json_classified(&value, bytes).err().unwrap());
+            assert!(matches!(error, Error::HostValueLimit(_)), "{error:?}");
+            assert!(error.is_correctable());
+        }
+        let mut deep = Value::Null;
+        for _ in 0..33 {
+            deep = json!([deep]);
+        }
+        let error = Error::host_value(
+            codec::from_json_classified(&deep, usize::MAX)
+                .err()
+                .unwrap(),
+        );
+        assert!(matches!(error, Error::HostValueLimit(_)), "{error:?}");
+        let error = Error::host_value(
+            codec::from_json_classified(&json!(u64::MAX), 1024)
+                .err()
+                .unwrap(),
+        );
+        assert!(matches!(error, Error::HostValue(_)), "{error:?}");
+        assert!(!error.is_correctable());
     }
 
     #[test]

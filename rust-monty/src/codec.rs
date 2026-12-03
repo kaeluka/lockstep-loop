@@ -22,15 +22,26 @@ const UNSUPPORTED: &str = "Python value is not JSON serializable";
 /// Counts bytes without ever allocating an encoded JSON buffer.
 struct Budget {
     remaining: usize,
+    // Typed provenance for an encoding failure; never infer its class from text.
+    limit_exceeded: bool,
 }
 
 impl Budget {
+    fn new(remaining: usize) -> Self {
+        Self {
+            remaining,
+            limit_exceeded: false,
+        }
+    }
+
     fn take(&mut self, bytes: usize) -> Result<(), String> {
-        self.remaining = self
-            .remaining
-            .checked_sub(bytes)
-            .ok_or_else(|| TOO_LARGE.to_owned())?;
-        Ok(())
+        if let Some(remaining) = self.remaining.checked_sub(bytes) {
+            self.remaining = remaining;
+            Ok(())
+        } else {
+            self.limit_exceeded = true;
+            Err(TOO_LARGE.to_owned())
+        }
     }
 
     fn encoded(&mut self, value: &impl Serialize) -> Result<(), String> {
@@ -40,6 +51,7 @@ impl Budget {
     fn string(&mut self, value: &str) -> Result<(), String> {
         // Reject large unescaped inputs before the serializer scans them.
         if value.len() > self.remaining {
+            self.limit_exceeded = true;
             return Err(TOO_LARGE.to_owned());
         }
         self.encoded(&value)
@@ -47,6 +59,7 @@ impl Budget {
 
     fn container(&mut self, depth: usize) -> Result<(), String> {
         if depth >= MAX_DEPTH {
+            self.limit_exceeded = true;
             return Err(TOO_DEEP.to_owned());
         }
         self.take(2) // brackets or braces
@@ -69,14 +82,31 @@ impl Write for Budget {
     }
 }
 
+/// Separates data-volume limits from unsupported native values without parsing
+/// diagnostic strings. Input callers can retain the legacy string diagnostic.
+pub(crate) enum EncodingError {
+    Limit(String),
+    Unsupported(String),
+}
+
 pub(crate) fn from_json(value: &Value, max_bytes: usize) -> Result<MontyObject, String> {
-    encode(
-        value,
-        &mut Budget {
-            remaining: max_bytes,
-        },
-        0,
-    )
+    from_json_classified(value, max_bytes).map_err(|error| match error {
+        EncodingError::Limit(message) | EncodingError::Unsupported(message) => message,
+    })
+}
+
+pub(crate) fn from_json_classified(
+    value: &Value,
+    max_bytes: usize,
+) -> Result<MontyObject, EncodingError> {
+    let mut budget = Budget::new(max_bytes);
+    encode(value, &mut budget, 0).map_err(|message| {
+        if budget.limit_exceeded {
+            EncodingError::Limit(message)
+        } else {
+            EncodingError::Unsupported(message)
+        }
+    })
 }
 
 fn encode(value: &Value, budget: &mut Budget, depth: usize) -> Result<MontyObject, String> {
@@ -133,13 +163,7 @@ fn encode(value: &Value, budget: &mut Budget, depth: usize) -> Result<MontyObjec
 }
 
 pub(crate) fn to_json(value: ObjectRef<'_>, max_bytes: usize) -> Result<Value, String> {
-    checked(
-        value,
-        &mut Budget {
-            remaining: max_bytes,
-        },
-        0,
-    )
+    checked(value, &mut Budget::new(max_bytes), 0)
 }
 
 fn checked(value: ObjectRef<'_>, budget: &mut Budget, depth: usize) -> Result<Value, String> {
@@ -272,9 +296,7 @@ pub(crate) fn arguments(args: &CallArgs, max_bytes: usize) -> Result<Value, Stri
     let keywords = args.kwargs();
     match (positional.len(), keywords.len()) {
         (0, _) => {
-            let mut budget = Budget {
-                remaining: max_bytes,
-            };
+            let mut budget = Budget::new(max_bytes);
             budget.container(0)?;
             let (json, witness) = decode_pairs(keywords, &mut budget, 0, false)?;
             // Check each original value against the type-preserving witness; a call

@@ -129,11 +129,31 @@ be unique ASCII identifiers beginning with a letter, excluding Python keywords
 and reserved `input`. Only the explicit allowlist is dispatched; there are no
 implicit orchestration functions, mounts, or OS handlers. The host validates its
 own argument schemas. Invalid argument shapes raise catchable Python `TypeError`
-without calling the host. Host errors (including `Error::Host(String)`), host
-construction/poll panics, invalid host results and infrastructure errors fail the
-invocation, not a catchable Python call. Unhandled Python errors and unsupported
-final values also return `Err`. Success is raw JSON, including ordinary dicts with
-`ok`/`value` keys, never a tool-result envelope.
+without calling the host. Callback errors, host construction/poll panics, invalid
+host results and infrastructure errors terminate the program with `Err`, not a
+catchable Python call. Unhandled Python errors and unsupported final values also
+return `Err`. Success is raw JSON, including ordinary dicts with `ok`/`value` keys,
+never a tool-result envelope.
+
+`Error::is_correctable()` identifies three typed failures that a caller may expose
+to its model as feedback for a **newly authored program**:
+
+- `Python`: syntax/runtime errors and invalid Python-to-JSON arguments/results.
+- `HostRequest`: an explicitly caller-identified request-validation error. Use
+  ordinary `Host` for unforeseen native failures, not this variant.
+- `HostValueLimit`: a successful callback's JSON result exceeded encoded byte or
+  nesting-depth admission. The model may narrow its request; limits are not relaxed.
+
+Classification comes from error variants and codec budget checks, never diagnostic
+string matching. Unsupported native results remain `HostValue`, and preflight
+`InputValue`, configuration, worker transport, memory/time ceilings and shared
+retained-state failures remain fatal. Monty 1.7 represents protocol/frame failures
+and forced suspension-budget aborts as `RuntimeError`, sometimes with Python frames,
+without a reliable public origin discriminator. This ambiguous exception class
+therefore remains fatal, **including Python-raised `RuntimeError`**; ordinary
+`NameError`, `SyntaxError`, `TypeError`, `ValueError`, etc. remain correctable.
+A caller must also preserve its owned child failure scopes. This API neither retries/resumes failed programs nor rolls back
+already executed host calls; fresh model work must obey the caller's normal budget.
 
 Before every valid host callback, the driver dumps the **current trusted VM**,
 reserves retained-state capacity, then terminates/releases its checkout **before
