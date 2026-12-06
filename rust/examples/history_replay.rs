@@ -69,9 +69,15 @@ fn investigate(
 
 type Backend = BTreeMap<NodeRef, Vec<u8>>;
 
-fn persist(agent: &AgentSnapshot<String>, backend: &mut Backend) -> Vec<u8> {
-    // Persist shallow immutable records BEFORE atomically publishing descriptor.
-    for (reference, node) in agent.store.records() {
+fn persist(
+    agent: &AgentSnapshot<String>,
+    base: Option<&AgentSnapshot<String>>,
+    backend: &mut Backend,
+) -> Vec<u8> {
+    // Every base-reachable record must already be durable in this backend.
+    // Export this captured revision, not unrelated writes from concurrent runs.
+    // Persist ALL shallow records BEFORE atomically publishing the descriptor.
+    for (reference, node) in agent.records_since(base) {
         let bytes = serde_json::to_vec(&node).unwrap();
         if let Some(old) = backend.get(&reference) {
             assert_eq!(old, &bytes);
@@ -102,7 +108,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (old, calls, _) = investigate("yesterday", "clean", None)?;
     assert_eq!(calls, 2);
     let mut backend = Backend::new();
-    let old_descriptor = persist(&old, &mut backend);
+    let old_descriptor = persist(&old, None, &mut backend);
     let restored = restore(&old_descriptor, backend.clone(), "writer-2");
     let (_, calls, answer) = investigate("today", "clean", Some(restored.clone()))?;
     assert_eq!((calls, answer.as_str()), (0, "Status: clean"));
@@ -110,7 +116,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(calls, 1);
     assert_eq!(old.root().observations.len(), 1);
     assert_eq!(extended.root().observations.len(), 2);
-    let extended_descriptor = persist(&extended, &mut backend);
+    let before = backend.len();
+    let delta_count = extended.records_since(Some(&old)).count();
+    let extended_descriptor = persist(&extended, Some(&old), &mut backend);
+    assert_eq!(backend.len() - before, delta_count);
+    assert!(delta_count < extended.records_since(None).count());
     for (index, status) in ["clean", "dirty"].iter().enumerate() {
         let restored = restore(
             &extended_descriptor,

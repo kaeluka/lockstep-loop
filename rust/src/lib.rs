@@ -18,9 +18,8 @@ mod history;
 use history::PathStep;
 pub use history::{
     AgentDescriptor, AgentQuery, AgentResolver, AgentSnapshot, ChildAgentRun, ChildAgentUpdate,
-    Conversation, Conversations, CursorError, EnvObservation, HistoryNode, NodeRef, Observation,
-    OutputRecord, RecordBatch, RecordStore, SubagentContract, SubagentRecord, UserContinuation,
-    WriteCursor,
+    Conversation, Conversations, EnvObservation, HistoryNode, NodeRef, Observation, OutputRecord,
+    RecordStore, SubagentContract, SubagentRecord, UserContinuation,
 };
 
 use indexmap::IndexMap;

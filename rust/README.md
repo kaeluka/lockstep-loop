@@ -67,16 +67,15 @@ self-contained AgentSnapshot pickle transport; this is a Python-only convenience
 not a new Rust snapshot serialization framework or a cross-language wire format:
 
 ```rust,ignore
-let mut cursor = None; // retain per live writable store across successful saves
+let mut persisted = None; // Option<AgentSnapshot<P>> for this destination
 let snapshot = agent.snapshot(); // capture FIRST; run.snapshot() may allocate records
-let batch = snapshot.store.changes_since(cursor.as_ref())?;
-for (reference, record) in &batch.records {
-    backend.insert_immutable(reference, encode_node(record))?;
+for (reference, record) in snapshot.records_since(persisted.as_ref()) {
+    backend.insert_immutable(&reference, encode_node(&record))?;
 }
 backend.flush_records()?; // caller's durability protocol
 let published = serde_json::to_vec(&snapshot.descriptor)?;
-backend.publish_descriptor(&published)?; // only AFTER records are durable
-cursor = Some(batch.next_cursor); // advance only after successful persistence
+backend.publish_descriptor(&published)?; // only AFTER all records are durable
+persisted = Some(snapshot); // advance the base only after successful persistence
 
 let snapshot = AgentSnapshot {
     descriptor: serde_json::from_slice(&published)?,
@@ -92,38 +91,43 @@ let agent = Agent::from_snapshot(snapshot, AgentRuntime::default())?;
 synchronous and must resolve valid immutable records without reentering the store.
 Reserve a unique namespace for every durable writer (the default is process-local
 only). Cloning a store shares its allocator/cache; independently reusing its
-namespace is invalid. Save local writes before descriptors, retain referenced old
-records, and reject collisions. The core traverses only relevant paths and performs
-no persistence I/O. Descriptors/records derive Serde when `P` supports it. No stable
+namespace is invalid. Save reachable records before descriptors, retain referenced
+old records, and reject collisions. Replay traverses only relevant paths; export
+has the costs described below. The core performs no persistence I/O.
+Descriptors/records derive Serde when `P` supports it. No stable
 cross-language/version wire format or migration aliases are promised.
 
-### Incremental local record writes (Rust only)
+### Snapshot-relative record export
 
-`RecordStore::changes_since(Option<&WriteCursor>) -> Result<RecordBatch<P>, CursorError>`
-returns `records: Vec<(NodeRef, Arc<HistoryNode<P>>)>` and `next_cursor: WriteCursor`.
-`None` exports all **local writes**, excluding loaded historical records. Subsequent
-reads use a range lookup (O(log N + K) for N local writes and K returned records),
-without scanning/cloning the full write map or requiring `P: Clone`.
-`records()` remains the full local-write-map export.
+`AgentSnapshot::records_since(Option<&AgentSnapshot<P>>)` returns an iterator of
+`(NodeRef, Arc<HistoryNode<P>>)`, without `P: Clone`, equality, or debug bounds.
+`None` exports exactly the complete reachable graph, including lazily loaded
+records, child snapshots, and every child invocation base/result. `Some(base)`
+exports the exact address-set difference: records reachable from this snapshot
+but not from `base`. All base-reachable records must already be durable in the
+same destination. Independent stores and writers are supported.
 
-Capture the snapshot **first**, then its batch; make all records durable **before**
-publishing that captured descriptor. Advance the cursor only after successful
-persistence. On failure, retain the cursor and retry; insert-only persistence must
-accept identical retries and reject conflicting contents. Cold-loaded base records
-are never exported by this API: they must already be durable or separately imported
-into the descriptor's destination storage.
+The iterator never exports unrelated executions, orphan writes, or superseded
+path copies. Equal roots return immediately without any loads. Otherwise it first
+indexes **all base-reachable addresses**, then walks the new graph, stopping at
+base references without loading their subtrees through the new store. This handles
+reordered edges and child/DAG sharing without unsafe positional assumptions.
+It is not a changed-path-only algorithm: cost is O(V_base + E_base + V_delta +
+E_delta), with O(V_base + V_delta + frontier) auxiliary memory, plus store caching
+and load costs. A cold base loads unchanged branches too. Iteration starts lazily;
+base indexing finishes before the first delta record is yielded.
 
-Records and watermark are captured atomically under the store lock. Concurrent
-later writes belong to later batches. A batch includes orphan writes, superseded
-path-copy ancestors and other runs' writes in that store; it is **not a reachable
-snapshot graph**, nor an Agent head publication or a completed-run transaction.
-Reads are non-destructive; old cursors and empty-batch cursors remain usable.
+Persist every yielded record before publishing the captured descriptor; yield
+order is not a durability order. On failure retain the old base, recreate the
+iterator, and retry with idempotent insert-only writes. Concurrent exports have
+private traversal state, not a shared writer cursor. They may upload a shared
+record twice, but never include each other's unreachable allocations. Publishing
+a current root still requires caller coordination; export does not merge histories.
 
-`WriteCursor` is opaque, cloneable, in-process progress, not a serialized checkpoint.
-Store clones accept it; independent stores return `CursorError::ForeignStore`,
-even if they incorrectly reuse the same namespace. Fresh writable stores start at
-`None`; never restore a cursor from a previous writer. The API adds no persistence
-I/O, serialization protocol, GC or crash recovery, and has no Python counterpart.
+`RecordStore::records()` remains low-level local-write inspection (including
+orphans, excluding loaded records), not a snapshot persistence export. This new
+export API is Rust-only; Python retains its existing local-record and full-snapshot
+pickle APIs. No backend I/O, GC, or in-flight crash recovery is added.
 
 ### Runtime configuration and grouping
 

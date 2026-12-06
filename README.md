@@ -110,7 +110,10 @@ Python supports `pickle.dump(agent.snapshot(), file)` and restoring the loaded
 snapshot directly; only load trusted pickle data. Export eagerly includes all
 reachable history and requires pickleable payloads, not runtime callbacks. The
 lower-level descriptor/record API remains available for lazy/incremental storage
-and Rust. The library owns immutable records, references, snapshots, and traversal;
+in both languages. Rust additionally exposes `snapshot.records_since(base)` to
+export reachable records absent from a previously persisted snapshot, excluding
+unrelated writes. Persist records before publishing the descriptor. The library
+owns immutable records, references, snapshots, and traversal;
 the caller owns codecs, filesystem/blob/database backends, and durable publication.
 The core performs no backend I/O. No manual version key is needed: pure tools are rerun, so implementation changes either
 preserve observations (reuse) or change them (branch). The current grouping function

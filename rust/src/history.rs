@@ -159,40 +159,30 @@ impl<P> Default for HistoryNode<P> {
     }
 }
 
-/// Opaque, in-process watermark for one actual [`RecordStore`] writer.
-///
-/// Clones of that store accept this cursor; independent stores never do, even
-/// with the same namespace. Cursors are reusable and remain valid after appends.
-/// They are not serialized checkpoints and retain no records or store handle.
-#[derive(Clone, Debug)]
-pub struct WriteCursor {
-    writer: Arc<()>,
-    next_index: u64,
-}
-
-/// Local writes and their atomically captured watermark, in allocation order.
-///
-/// This is not a reachable snapshot graph: orphan writes, path-copy ancestors,
-/// and writes from other runs sharing the store are included. Loaded historical
-/// records are excluded. Exporting shares immutable records without cloning P.
-#[derive(Debug)]
-pub struct RecordBatch<P> {
-    pub records: Vec<(NodeRef, Arc<HistoryNode<P>>)>,
-    pub next_cursor: WriteCursor,
-}
-
-/// An invalid cursor supplied to [`RecordStore::changes_since`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-pub enum CursorError {
-    #[error("write cursor belongs to a different record store")]
-    ForeignStore,
+impl<P> HistoryNode<P> {
+    /// Every referenced history, including child invocation bases and results.
+    fn references(&self) -> impl DoubleEndedIterator<Item = &NodeRef> {
+        self.observations
+            .iter()
+            .map(|edge| &edge.continuation)
+            .chain(
+                self.user_continuations
+                    .iter()
+                    .map(|edge| &edge.continuation),
+            )
+            .chain(self.subagents.iter().flat_map(|child| {
+                std::iter::once(&child.snapshot.root).chain(child.runs.iter().flat_map(|run| {
+                    run.base
+                        .iter()
+                        .map(|base| &base.root)
+                        .chain(std::iter::once(&run.snapshot.root))
+                }))
+            }))
+    }
 }
 
 type Loader<P> = dyn Fn(&NodeRef) -> Arc<HistoryNode<P>> + Send + Sync;
 struct Records<P> {
-    // A separate identity token lets cursors outlive the writer without retaining
-    // its records, and prevents pointer reuse from accepting an old cursor.
-    writer: Arc<()>,
     writes: BTreeMap<NodeRef, Arc<HistoryNode<P>>>,
     cache: BTreeMap<NodeRef, Arc<HistoryNode<P>>>,
 }
@@ -241,7 +231,6 @@ impl<P> RecordStore<P> {
         Self {
             namespace,
             records: Arc::new(Mutex::new(Records {
-                writer: Arc::new(()),
                 writes: BTreeMap::new(),
                 cache: BTreeMap::new(),
             })),
@@ -292,66 +281,9 @@ impl<P> RecordStore<P> {
         records.cache.insert(reference.clone(), node.clone());
         node
     }
-    /// Non-destructively export local writes since a previous batch watermark.
-    ///
-    /// `None` returns all local writes, never loaded historical records. The
-    /// records and next cursor are captured together under the store lock; later
-    /// writes appear in the next batch. An empty batch also returns a usable
-    /// cursor. Reads/retries do not consume records or invalidate older cursors.
-    /// This uses a range lookup: O(log N + K) work for N local writes and K returned
-    /// records, without scanning or cloning the prefix or cloning payloads.
-    ///
-    /// Capture the snapshot FIRST (run snapshot capture can allocate records),
-    /// then collect its store's batch. Persist records BEFORE publishing the
-    /// captured descriptor, and advance your cursor only after successful
-    /// persistence. Cold-loaded base records must already be durable/imported;
-    /// each fresh writable store starts with `None`. Batches include unrelated
-    /// runs and unreachable allocations, not just the captured snapshot's graph.
-    /// No I/O, serialization protocol, or crash recovery is provided.
-    ///
-    /// # Errors
-    /// Returns [`CursorError::ForeignStore`] for a cursor from any independent
-    /// store, even one reusing this store's namespace. Store clones are accepted.
-    ///
-    /// ```
-    /// use lockstep_loop::{HistoryNode, RecordStore};
-    /// let store = RecordStore::<String>::new("reserved-writer");
-    /// let initial = store.changes_since(None)?;
-    /// let reference = store.put(HistoryNode::default());
-    /// let batch = store.changes_since(Some(&initial.next_cursor))?;
-    /// assert_eq!(batch.records[0].0, reference);
-    /// assert!(store.changes_since(Some(&batch.next_cursor))?.records.is_empty());
-    /// # Ok::<(), lockstep_loop::CursorError>(())
-    /// ```
-    pub fn changes_since(
-        &self,
-        cursor: Option<&WriteCursor>,
-    ) -> Result<RecordBatch<P>, CursorError> {
-        let records = self.records.lock().expect("record store poisoned");
-        if let Some(cursor) = cursor
-            && !Arc::ptr_eq(&cursor.writer, &records.writer)
-        {
-            return Err(CursorError::ForeignStore);
-        }
-        let start = NodeRef {
-            namespace: self.namespace.clone(),
-            index: cursor.map_or(0, |cursor| cursor.next_index),
-        };
-        Ok(RecordBatch {
-            records: records
-                .writes
-                .range(start..)
-                .map(|(reference, node)| (reference.clone(), Arc::clone(node)))
-                .collect(),
-            next_cursor: WriteCursor {
-                writer: Arc::clone(&records.writer),
-                next_index: records.writes.len() as u64,
-            },
-        })
-    }
-
-    /// Local writes only. Persist these before publishing any new descriptor.
-    /// Returns the full write set; use [`Self::changes_since`] for incremental reads.
+    /// Inspect all local writes, including orphans and unrelated executions.
+    /// Loaded records are excluded. Use [`AgentSnapshot::records_since`] to export
+    /// a complete snapshot or a snapshot-relative persistence delta.
     pub fn records(&self) -> BTreeMap<NodeRef, Arc<HistoryNode<P>>> {
         self.records
             .lock()
@@ -390,6 +322,79 @@ impl<P> AgentSnapshot<P> {
     pub fn load(&self, reference: &NodeRef) -> Arc<HistoryNode<P>> {
         self.store.load(reference)
     }
+    /// Export exactly the reachable records absent from a previously persisted snapshot.
+    ///
+    /// `None` exports the complete reachable graph. `Some(base)` assumes every
+    /// record reachable from `base` is already durable in the destination. Both
+    /// snapshots may use independent lazy stores; identity is the exact NodeRef,
+    /// never payload equality, writer state, or edge position. Unrelated writes,
+    /// orphans, and intermediate path copies are excluded. No payload is cloned.
+    ///
+    /// Traversal includes child snapshots and every invocation base/result. It is
+    /// iterative, deduplicated, and lazy until iteration starts. Equal roots return
+    /// no records without loading either graph. Otherwise the first iteration
+    /// indexes the entire base graph, then the new traversal stops at known base
+    /// references without loading them through the new store. This exact set
+    /// difference handles moved/reordered DAG sharing, but is NOT O(changed-path)
+    /// work: it takes O(V_base + E_base + V_delta + E_delta) traversal work and
+    /// O(V_base + V_delta + frontier) auxiliary space (plus store load/cache costs).
+    /// A cold base therefore loads its unchanged branches too. No index or cursor
+    /// is shared between exporters.
+    ///
+    /// Capture the snapshot first; persist all yielded records before publishing
+    /// its descriptor. Iteration order is not a durability order. Retain `base`
+    /// until persistence succeeds; retry with a new iterator and idempotent writes.
+    /// Concurrent executions can export independently against the same base, with
+    /// no merging or change to the agent's last-completion-wins publication policy.
+    /// Loader failures keep the RecordStore infrastructure-failure contract.
+    ///
+    /// ```
+    /// use lockstep_loop::{AgentDescriptor, AgentSnapshot, HistoryNode, RecordStore};
+    /// let store = RecordStore::<String>::new("snapshot-export-example");
+    /// let snapshot = AgentSnapshot {
+    ///     descriptor: AgentDescriptor {
+    ///         initial_messages: vec![lockstep_loop::MessageEnvelope::user("task".into())],
+    ///         tools: vec![], subagents: vec![], root: store.put(HistoryNode::default()),
+    ///     },
+    ///     store,
+    /// };
+    /// assert_eq!(snapshot.records_since(None).count(), 1);
+    /// assert_eq!(snapshot.records_since(Some(&snapshot)).count(), 0);
+    /// ```
+    pub fn records_since<'a>(
+        &'a self,
+        base: Option<&'a Self>,
+    ) -> impl Iterator<Item = (NodeRef, Arc<HistoryNode<P>>)> + 'a {
+        let unchanged = base.is_some_and(|base| base.descriptor.root == self.descriptor.root);
+        let mut pending = if unchanged {
+            Vec::new()
+        } else {
+            vec![self.descriptor.root.clone()]
+        };
+        let mut base = if unchanged { None } else { base };
+        let mut known = HashSet::new();
+        std::iter::from_fn(move || {
+            if let Some(base) = base.take() {
+                let mut previous = vec![base.descriptor.root.clone()];
+                while let Some(reference) = previous.pop() {
+                    if known.insert(reference.clone()) {
+                        let node = base.load(&reference);
+                        previous.extend(node.references().rev().cloned());
+                    }
+                }
+            }
+            while let Some(reference) = pending.pop() {
+                // The same set both excludes durable records and deduplicates the delta.
+                if known.insert(reference.clone()) {
+                    let node = self.load(&reference);
+                    pending.extend(node.references().rev().cloned());
+                    return Some((reference, node));
+                }
+            }
+            None
+        })
+    }
+
     /// Lazy leaf inspection. Child agents are separate tries; use child(entry)
     /// to inspect them. This never executes tools or creates records.
     pub fn conversations(&self) -> Conversations<'_, P> {

@@ -321,6 +321,13 @@ at a particular revision.
   symmetrically. Restore structural configuration from the snapshot and attach
   runtime behavior explicitly, without making the caller implement replay.
 - Conversation views and child provenance anchor snapshots, not mutable agents.
+- Rust incremental persistence is snapshot-relative: `records_since(base)` exports
+  reachable records absent from a previously persisted snapshot, not a writer's
+  allocation log. Concurrent exports keep independent traversal state. Persist
+  all records before publishing the descriptor; advance the base only on success.
+  Exact-reference graph traversal includes child invocation bases/results and
+  excludes unrelated writes. The current implementation indexes a nonidentical
+  base graph before pruning the new traversal; see the reference for load costs.
 - Python supports direct trusted pickle of the reachable history as a convenience;
   both languages retain immutable descriptor/record APIs for lazy or incremental
   persistence. See the persistence reference for codecs and format limitations.

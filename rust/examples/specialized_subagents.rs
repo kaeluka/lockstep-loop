@@ -146,7 +146,7 @@ fn publish(result: &BatchResult<String>, backend: &Backend) -> AgentDescriptor<S
     let mut backend = backend.lock().unwrap();
     // Insert-only shallow records BEFORE publishing any descriptor. No parent
     // descriptor is required to load this child investigation in another run.
-    for (reference, node) in agent.store.records() {
+    for (reference, node) in agent.records_since(None) {
         let bytes = serde_json::to_vec(&node).unwrap();
         if let Some(old) = backend.get(&reference) {
             assert_eq!(old, &bytes);

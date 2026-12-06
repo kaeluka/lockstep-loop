@@ -230,20 +230,24 @@ persistence I/O:
    `NodeRef(namespace, index)` addresses are monotonic per writer, not content hashes
    or public conversation identities. Python defaults to UUIDs; Rust defaults are
    process-local, so durable Rust writers must explicitly reserve namespaces.
-2. Capture the snapshot **first**, then collect its store's local writes. Persist
-   `snapshot.store.records()` (or Rust's incremental `changes_since`, below) using
-   caller-owned codecs and insert-only semantics. Reject conflicting collisions
-   instead of overwriting records; identical retries may succeed. Retain all old
-   referenced records, including child roots and independent run snapshots.
+2. Capture the snapshot **first**. In Rust, enumerate
+   `snapshot.records_since(base.as_ref())`: with no base, export the full reachable
+   graph; otherwise every base-reachable record must already be durable here.
+   Python retains `snapshot.store.records()` for local-write export; historical
+   records loaded from elsewhere must already be durable or separately imported.
+   Persist records using caller-owned codecs and insert-only semantics. Reject
+   conflicting collisions instead of overwriting records; identical retries may
+   succeed. Retain old records, including child roots and independent snapshots.
 3. Only after records are durable, publish `snapshot.descriptor` atomically using
    the caller's storage protocol. Failures can leave orphan records.
 4. Decode a descriptor and attach a fresh writable RecordStore with a lazy
    `load(NodeRef)` callback. Construct `AgentSnapshot`, then `Agent.from_snapshot`
    with runtime callbacks. Neither construction traverses nodes. The core, not the
    caller, implements path traversal, observation matching and nested replay.
-5. Save new local writes and the new descriptor; already stored records need not
-   be rewritten. A shared/cloned store shares its allocator/cache; two independent
-   stores must not reuse a writer namespace.
+5. In Rust, export against the previously persisted snapshot, publish the new
+   descriptor, and advance the base only after success. In Python, save new local
+   writes before publishing the descriptor. Shared/cloned stores share an
+   allocator/cache; independent stores must reserve unique writer namespaces.
 
 Records are shallow: successors are addresses, not recursively encoded nodes.
 Existing tests round-trip 256 tool turns over two paths with default JSON limits,
@@ -251,7 +255,8 @@ then load only the selected 257 nodes. Conversation traversal is iterative and d
 load child tries unless explicitly inspected. Payload codecs still need to support
 the payload's own nesting/size. Rust descriptors/records derive Serde when supported
 by P; the advanced Python example pickles trusted records individually, never live
-handles. This protocol does not eagerly bundle reachable records like direct pickle.
+handles. Rust export yields records individually rather than eagerly building a
+bundle, though indexing a nonidentical base visits its entire graph as described below.
 
 Loaders are synchronous, non-reentrant and expected to resolve valid records.
 Missing/corrupt records and loader failures are infrastructure failures; restart
@@ -260,48 +265,45 @@ fully validated. There is no cross-language/version wire guarantee or legacy
 migration layer. Stores retain writes and cached loads, with no GC/eviction.
 Deep path copying may cause quadratic write volume; observation lookup is linear.
 
-#### Rust incremental local-write cursors
+#### Snapshot-relative record export (Rust)
 
-Rust additionally exports `WriteCursor`, `RecordBatch<P>` and `CursorError`:
+Rust exports `AgentSnapshot::records_since(Option<&AgentSnapshot<P>>)` as an
+iterator of `(NodeRef, Arc<HistoryNode<P>>)`, with no `P: Clone`, equality, or debug
+bound. Python does not yet expose this API.
 
-```rust,ignore
-// Retain cursor per live writable store; initialize to None for a fresh writer.
-let snapshot = run.snapshot(); // FIRST: capture can allocate path-copy records
-let batch = snapshot.store.changes_since(cursor.as_ref())?;
-// Caller persists batch.records, makes them durable, then publishes snapshot.descriptor.
-// Only after successful persistence:
-cursor = Some(batch.next_cursor);
-```
+No base exports exactly the reachable graph. A base exports the exact difference
+between the new and old reachable address sets. Traversal includes observation
+and user edges, child descriptors, and every child invocation's base/result.
+Shared DAG records are deduplicated iteratively. The graphs can live in independent
+stores/writers; no writer identity, payload equality, or positional correspondence
+is assumed. A record moved under another edge is still recognized as already
+present. Orphans, superseded path copies, and unrelated runs' writes are excluded.
 
-`RecordStore::changes_since(&self, Option<&WriteCursor>)` returns
-`Result<RecordBatch<P>, CursorError>`. Its public fields are
-`records: Vec<(NodeRef, Arc<HistoryNode<P>>)>` and `next_cursor: WriteCursor`.
-`None` returns all local writes; a cursor returns only subsequent local writes,
-ordered by allocation index. The records and watermark are captured atomically
-under the store lock, so concurrent later writes appear in later batches. Range
-lookup costs O(log N + K), for N local writes and K returned records, rather than
-scanning/cloning the full map; only addresses and Arcs are cloned, with no `P: Clone`
-bound. `records()` retains its existing full-local-write-map behavior.
+**Cost and laziness:** creating an iterator loads nothing. Matching roots return
+no records without loading either graph. Otherwise the first iteration indexes
+all base-reachable addresses, then the new traversal stops at those references
+without loading their descendants through the new store. This base scan is needed
+by this implementation for exact membership even when child histories are moved
+or reused elsewhere. It is not a changed-path-only diff: traversal work is
+O(V_base + E_base + V_delta + E_delta), auxiliary memory is
+O(V_base + V_delta + frontier), and store caching/load costs are additional. In
+particular, a cold base loads unchanged branches too. No persistent reachability
+index or shared mutable export cursor is maintained.
 
-This is a **store write log, not a snapshot reachability export**. It includes
-allocated path-copy ancestors, orphan writes and writes from other runs sharing
-that writer, regardless of completion/publication. It excludes all loaded historical
-records, even cached ones. Cold-loaded base records must already be durable in the
-descriptor's destination storage, or the caller must import them separately.
+Each invocation has private traversal state and exports a fixed captured revision.
+Concurrent appenders cannot add unrelated records to it. Retry by recreating the
+iterator with the same base; reads do not consume records. A partially persisted
+export is not a published snapshot: make **all** records durable before publishing
+the descriptor, regardless of yield order. Advance the caller's persisted base
+only after success. Multiple exporters may upload a shared record more than once;
+use idempotent writes. Publishing the latest root remains an explicit caller policy,
+not snapshot merging or a change to the Agent's last-completion-wins semantics.
 
-Reads are non-destructive. Keep the old cursor on persistence failure and retry;
-older cursors remain valid after appends, and empty batches yield usable cursors.
-Each cursor is opaque, cloneable and scoped to the actual in-process store writer:
-cloned store handles accept it, independent stores reject it with
-`CursorError::ForeignStore`, even if they reuse the same namespace. Namespace
-uniqueness remains a separate caller responsibility for durable addresses.
-Cursors retain no history records and are not serialized/resumable checkpoints.
-A fresh writable store always begins with `None`, including after a cold load.
-
-This incremental cursor API is **Rust-only**; Python retains its existing APIs.
-No backend I/O, destructive drain, serialization protocol, snapshot graph change
-or in-flight crash recovery is introduced. See the [Rust guide](../rust/README.md#incremental-local-record-writes-rust-only)
-for the caller-owned persistence ordering.
+`RecordStore.records()` remains local-write inspection, including orphans and
+excluding loaded records. It is not the Rust snapshot export API. Python retains
+local-record export and full reachable-graph pickle, not snapshot-relative deltas.
+No backend I/O, GC, wire-version compatibility, or in-flight crash recovery is
+added. See the runnable [Rust](../rust/examples/history_replay.rs) example.
 
 ### Feedback: shared-path inheritance in the new snapshot
 

@@ -76,7 +76,7 @@ fn serve(mut loop_: AgentRun<String>) -> (BatchResult<String>, usize) {
 type Backend = BTreeMap<NodeRef, Vec<u8>>;
 fn persist(agent: &AgentSnapshot<String>, backend: &mut Backend) -> Vec<u8> {
     // Caller persistence: shallow records first, descriptor publication last.
-    for (reference, node) in agent.store.records() {
+    for (reference, node) in agent.records_since(None) {
         let encoded = serde_json::to_vec(&node).unwrap();
         if let Some(old) = backend.get(&reference) {
             assert_eq!(old, &encoded);

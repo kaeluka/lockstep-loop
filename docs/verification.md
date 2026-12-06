@@ -69,7 +69,7 @@ new test run occurred whenever this document was edited.
 | Initial assistant context cannot make a budget fallback eligible for continuation | `test_initial_assistant_context_does_not_make_budget_fallback_a_completed_answer` in [Python domain regressions](../python/tests/test_domain_model.py), [Rust recording](../rust/tests/always_record.rs) |
 | Explicit Python snapshot formatting: reachable records, opaque representations, lazy loads, deep sharing and lightweight repr | [Python formatting suite](../python/tests/test_snapshot_format.py) |
 | Direct Python snapshot pickle: reachable graph, loader materialization, child bases/results, sharing, fresh writers and failures | [Python pickle suite](../python/tests/test_snapshot_pickle.py), [direct example](../python/examples/snapshot_pickle.py) |
-| Rust local-write cursor identity, capture/export ordering, non-destructive reads and lazy-loaded exclusions | [Rust record-store changes](../rust/tests/record_store_changes.rs) |
+| Rust snapshot-relative exact record export, equal-root no-load fast path, explicit base-index costs, DAG sharing, concurrent forks, deep traversal, and lazy roundtrips | [Rust snapshot records](../rust/tests/snapshot_records.rs) |
 | No keys needed; implementation changes reuse or branch; external policy is caller-owned | [Python structural reuse](../python/tests/test_structural_reuse.py), [Rust structural reuse](../rust/tests/structural_reuse.rs), specialist suites |
 
 Structural-reuse suites verify default/custom identity reuse in both directions,
@@ -113,7 +113,11 @@ model. This checklist specifies required coverage, not a report of a new test ru
   Rust recorded-turn incompatibility remains terminal. Stored terminal failures
   cancel work and prevent publication; rejection must never accept incompatible
   history.
-- Storage round trips and lazy traversal require no core backend I/O.
+- Storage round trips and lazy traversal require no core backend I/O. Rust snapshot
+  export includes exactly reachable records not reachable from the persisted base,
+  including child bases/results; excludes orphan/unrelated writes; and is safe for
+  independent concurrent exporters. Equal roots load nothing. Test and document
+  base-index costs rather than claiming changed-path-only complexity.
 - Direct Python pickle includes exactly the complete reachable graph, including
   child invocation bases/results, iteratively deduplicated by address. Preserve
   full pickleable values and sharing; exclude locks/loaders/runtime callbacks.
