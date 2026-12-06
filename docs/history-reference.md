@@ -78,7 +78,8 @@ The one history model serves both replay and inspection/persistence:
 - `AgentSnapshot` pairs `AgentDescriptor` (ordered initial envelopes, ordered
   tools, nested configuration and root reference) with a `RecordStore`.
 - `HistoryNode` retains the full assistant message, calls/arguments and environment
-  visits. No assistant means an open continuation, not a fabricated answer.
+  visits. In Rust, `tool_finish` can mark an explicit host-completed tool turn;
+  otherwise no assistant means an open continuation, not a fabricated answer.
 - `Observation` retains representative `OutputRecord(tool_output=...)` tuples,
   exact per-environment `EnvObservation` evidence and a continuation `NodeRef`.
 - `UserContinuation` records full feedback messages and shallow successor addresses.
@@ -103,6 +104,31 @@ remain anchored across later head publications. Conversation accessors select th
 latest model answer or named final-tool input as caller-chosen asset values. See
 [conversation inspection](agent-assets.md#inspecting-conversations) and
 [asset extraction](agent-assets.md#extracting-assets).
+
+### Rust tool-turn completion
+
+Rust's `AgentRun::complete_tool_batch(ToolBatchCompletion { completions, finished })`
+(and `BatchLoop` equivalent) atomically accepts the remaining real observations of
+one tool turn and optional per-environment final values. It cannot bypass unfinished
+siblings. Continuing environments and finished environments refine separately;
+terminal values use the same caller-supplied equivalence policy as observations.
+
+The observation successor has `HistoryNode.tool_finish: Option<ToolFinish<P>>`,
+where `ToolFinish { value }` distinguishes an actual null value from absence. It
+has no fabricated assistant message. `EnvObservation.tool_finish` stores actual
+per-environment terminal values; the endpoint holds the historical representative.
+The current run's results retain actual terminal values even when equivalence
+permits different values to share the endpoint. Both optional fields default to
+absence when decoding older Rust records and are omitted when absent.
+
+All final-turn tools execute again on replay. A change between finish and continue,
+or a non-equivalent final value, selects a different observation continuation even
+when ordinary tool observations match. Feedback resolves a completed tool endpoint
+by this same replay, then appends a user edge and continues. Conversation
+`is_complete()` recognises these endpoints; `get_final_output_asset()` returns the
+latest model answer or tool-finish representative, while `get_last_answer_asset()`
+continues to mean an actual model answer. Python does not yet support these fields
+or operations; do not treat Rust histories with tool finishes as Python-compatible.
 
 ### Specialized tools and independently reusable child histories
 

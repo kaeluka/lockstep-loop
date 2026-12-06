@@ -189,6 +189,7 @@ fn child_provenance_and_user_edges_are_part_of_the_reachable_graph() {
             representative: vec![OutputRecord { tool_output: None }],
             evidence: vec![EnvObservation {
                 env_id: "env".into(),
+                tool_finish: None,
                 outputs: vec![OutputRecord {
                     tool_output: Some("actual".into()),
                 }],

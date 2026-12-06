@@ -164,6 +164,48 @@ initial-message/spec factory outputs. Provider/adapter and grouping-policy isola
 remain caller-owned, without manual version keys. Payload Clone must have immutable
 value semantics; interior-mutable aliases must never change submitted facts.
 
+### Explicit completion from a tool turn
+
+A caller may finish with an actual computed value without asking the model for
+another turn or inventing an assistant answer:
+
+```rust,ignore
+run.complete_tool_batch(ToolBatchCompletion {
+    completions: vec![ToolCompletion {
+        request_id: code_request.request_id,
+        results: vec![("packet-a/v2".into(), actual_tool_observation)],
+    }],
+    finished: vec![("packet-a/v2".into(), actual_final_value)],
+})?;
+assert!(run.is_done());
+let result = run.result()?;
+```
+
+This also exists on `BatchLoop`. It atomically validates/settles all remaining
+caller-executed tool requests in one assistant turn. Already-completed siblings
+count; unfinished siblings or native children cannot be bypassed. Each finished
+environment must belong to that turn and occur once. Environments omitted from
+`finished` continue normally. An empty `finished` list is ordinary continuation;
+a listed JSON null/optional None is a real final value. Invalid batches leave all
+requests correctable. Existing `Completion::Tool` always continues normally.
+
+History records real per-call observations followed by an explicit
+`HistoryNode.tool_finish` endpoint, not a synthetic assistant message. Both finish
+versus continue and the terminal payload participate in replay/refinement using
+the current comparison function. Every tool still re-executes, including every
+call in a final batch. `EnvObservation.tool_finish` retains exact per-environment
+values; run results return those actual values even under coarse equivalence.
+`Conversation::get_final_output_asset()` returns the latest completed model answer
+or tool-finish representative, including one preceding an open follow-up.
+`get_last_answer_asset()` remains specific to real model answers.
+
+Feedback resolves these endpoints just like model-answer endpoints. It replays
+the complete tool turn, appends the user message, and resumes reasoning; it does
+not require an extra assistant turn to manufacture completion. Changed evidence,
+finish disposition, or a non-equivalent finish value cannot resolve stale feedback.
+Old Rust records lacking `tool_finish` remain readable. This feature is currently
+Rust-only; Python has not yet implemented explicit tool-turn completion.
+
 ### Feedback, budgets and failures
 
 ```rust,ignore

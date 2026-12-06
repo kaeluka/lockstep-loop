@@ -26,6 +26,16 @@ pub struct OutputRecord<P> {
 pub struct EnvObservation<P> {
     pub env_id: String,
     pub outputs: Vec<OutputRecord<P>>,
+    /// Actual host-declared terminal value, independent of representative substitution.
+    #[serde(default = "Option::default", skip_serializing_if = "Option::is_none")]
+    pub tool_finish: Option<ToolFinish<P>>,
+}
+
+/// Explicit completion of a tool turn. The wrapper distinguishes a null payload
+/// from absence and is not an assistant message.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ToolFinish<P> {
+    pub value: P,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -141,6 +151,9 @@ pub struct ChildAgentUpdate<P> {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct HistoryNode<P> {
     pub assistant: Option<MessageEnvelope<P>>,
+    /// Representative terminal value following a fully observed tool turn.
+    #[serde(default = "Option::default", skip_serializing_if = "Option::is_none")]
+    pub tool_finish: Option<ToolFinish<P>>,
     pub env_ids: Vec<String>,
     pub observations: Vec<Observation<P>>,
     pub subagents: Vec<SubagentRecord<P>>,
@@ -151,6 +164,7 @@ impl<P> Default for HistoryNode<P> {
     fn default() -> Self {
         Self {
             assistant: None,
+            tool_finish: None,
             env_ids: Vec::new(),
             observations: Vec::new(),
             subagents: Vec::new(),
@@ -564,10 +578,35 @@ impl<P> Conversation<'_, P> {
             .collect()
     }
     pub fn is_complete(&self) -> bool {
-        self.node()
-            .assistant
-            .as_ref()
-            .is_some_and(|m| m.role == Role::Assistant && m.tool_calls.is_empty())
+        self.node().tool_finish.is_some()
+            || self
+                .node()
+                .assistant
+                .as_ref()
+                .is_some_and(|m| m.role == Role::Assistant && m.tool_calls.is_empty())
+    }
+    /// Latest actual completion, either a model answer or an explicit tool-turn
+    /// finish. Tool finishes expose their historical representative here; exact
+    /// per-environment values remain in observation evidence and run results.
+    pub fn get_final_output_asset(&self) -> Option<&P> {
+        for step in self.path.iter().rev() {
+            if let Some(finish) = &step.node.tool_finish {
+                return Some(&finish.value);
+            }
+            if let Some(message) = &step.node.assistant
+                && message.role == Role::Assistant
+                && message.tool_calls.is_empty()
+            {
+                return Some(&message.content);
+            }
+        }
+        self.snapshot
+            .descriptor
+            .initial_messages
+            .iter()
+            .rev()
+            .find(|m| m.role == Role::Assistant && m.tool_calls.is_empty())
+            .map(|m| &m.content)
     }
     /// Latest no-tool model response, including initial messages and ancestors
     /// before open feedback work.

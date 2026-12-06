@@ -308,6 +308,16 @@ A completion is the caller's submission of results for a work request.
 
 **User-facing operation:** submit a completion to advance the investigation.
 
+Rust also supports an explicit caller-computed terminal outcome via
+`complete_tool_batch(ToolBatchCompletion { completions, finished })`. This settles
+all remaining tool requests of one turn atomically, never bypasses unfinished
+siblings, and supplies actual per-environment final values without manufacturing
+an assistant response. Finish/continue disposition and terminal payload participate
+in refinement and replay. Every tool still executes on replay; exact terminal
+values remain in evidence and results. An explicit terminal history endpoint is a
+valid target for ordinary user feedback. This is currently Rust-only, not Python
+parity, and does not add provider/execution/storage policy to the core.
+
 ### Snapshot
 
 A snapshot captures an agent's initial messages, tool specifications, and history

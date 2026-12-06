@@ -19,7 +19,7 @@ use history::PathStep;
 pub use history::{
     AgentDescriptor, AgentQuery, AgentResolver, AgentSnapshot, ChildAgentRun, ChildAgentUpdate,
     Conversation, Conversations, EnvObservation, HistoryNode, NodeRef, Observation, OutputRecord,
-    RecordStore, SubagentContract, SubagentRecord, UserContinuation,
+    RecordStore, SubagentContract, SubagentRecord, ToolFinish, UserContinuation,
 };
 
 use indexmap::IndexMap;
@@ -245,6 +245,15 @@ impl<P> LlmCompletion<P> {
 pub struct ToolCompletion<P> {
     pub request_id: String,
     pub results: Vec<(String, P)>,
+}
+
+/// Atomically settle the remaining caller-executed tools of one assistant turn.
+/// `finished` supplies actual final values for any subset of its environments;
+/// absent environments continue normally. A null payload is a real final value.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToolBatchCompletion<P> {
+    pub completions: Vec<ToolCompletion<P>>,
+    pub finished: Vec<(String, P)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -557,7 +566,7 @@ pub enum LoopError {
     InvalidFeedback,
     #[error("no recorded completed conversation on the feedback resolution path")]
     FeedbackResolutionMiss,
-    #[error("expected one user continuation after a final assistant answer")]
+    #[error("expected one user continuation after a completed endpoint")]
     InvalidUserContinuation,
     #[error("resolve a recorded single-environment run before appending user context")]
     UnresolvedConversation,
@@ -579,6 +588,8 @@ pub enum LoopError {
     },
     #[error("tool completion for {0} must return exactly one result per env in the request")]
     InvalidToolCompletion(String),
+    #[error("invalid tool batch completion: {0}")]
+    InvalidToolBatchCompletion(String),
     #[error("duplicate tool call id {0:?} in one assistant turn")]
     DuplicateToolCallId(String),
     #[error("the loop is not done")]
@@ -599,6 +610,7 @@ struct Branch<P> {
     history_path: Vec<PathStep>,
     turn_calls: Vec<ToolCall>,
     turn_results: HashMap<String, BTreeMap<String, P>>,
+    finished: BTreeMap<String, P>,
 }
 
 enum FinishReason {
@@ -614,6 +626,7 @@ struct FinalBranch<P> {
     branch_id: String,
     env_ids: Vec<String>,
     content: P,
+    tool_values: BTreeMap<String, P>,
 }
 
 struct ChildLink<P, K> {
@@ -836,6 +849,7 @@ where
             history_path: Vec::new(),
             turn_calls: Vec::new(),
             turn_results: HashMap::new(),
+            finished: BTreeMap::new(),
         };
         let mut loop_ = Self {
             metadata: config.metadata,
@@ -938,6 +952,99 @@ where
             _ => unreachable!("completion kind was validated"),
         }
         self.outstanding.remove(&request_id);
+        self.error.clone().map_or(Ok(()), Err)
+    }
+
+    /// Settle one whole tool turn with explicit host completion values. Validation
+    /// is atomic: invalid batches leave every request outstanding and correctable.
+    /// Existing observations, including completed native children, are retained;
+    /// unfinished siblings cannot be bypassed. No assistant message is invented.
+    pub fn complete_tool_batch(
+        &mut self,
+        completion: ToolBatchCompletion<P>,
+    ) -> Result<(), LoopError> {
+        if let Some(error) = &self.error {
+            return Err(error.clone());
+        }
+        let invalid = |message: &str| LoopError::InvalidToolBatchCompletion(message.into());
+        let first = completion
+            .completions
+            .first()
+            .ok_or_else(|| invalid("at least one outstanding tool request is required"))?;
+        let ids: HashSet<_> = completion
+            .completions
+            .iter()
+            .map(|c| c.request_id.clone())
+            .collect();
+        if ids.len() != completion.completions.len() {
+            return Err(invalid("duplicate request IDs"));
+        }
+        if let Some(route) = self.child_routes.get(&first.request_id) {
+            let key = route.child_key.clone();
+            if !ids.iter().all(|id| {
+                self.child_routes
+                    .get(id)
+                    .is_some_and(|r| r.child_key == key)
+            }) {
+                return Err(invalid("requests must belong to one invocation"));
+            }
+            let child = &mut self.children.get_mut(&key).expect("live child route").child;
+            let result = child.complete_tool_batch(completion);
+            if let Some(error) = child.error.clone() {
+                self.fail(error.clone());
+                return Err(error);
+            }
+            result?;
+            for id in ids {
+                self.child_routes.remove(&id);
+            }
+            self.rollup_children();
+            return self.error.clone().map_or(Ok(()), Err);
+        }
+        let Some(Request::Tool(first_request)) = self.outstanding.get(&first.request_id) else {
+            return Err(invalid("batch requires outstanding tool requests"));
+        };
+        let branch_id = first_request.branch_id.clone();
+        let branch = &self.branches[&branch_id];
+        for item in &completion.completions {
+            let request = self
+                .outstanding
+                .get(&item.request_id)
+                .ok_or_else(|| LoopError::UnknownRequest(item.request_id.clone()))?;
+            let Request::Tool(tool) = request else {
+                return Err(invalid("batch requires outstanding tool requests"));
+            };
+            if tool.branch_id != branch_id {
+                return Err(invalid("requests must belong to one assistant turn"));
+            }
+            self.validate_completion(request, &Completion::Tool(item.clone()))?;
+        }
+        if branch.turn_results.len() + completion.completions.len() != branch.turn_calls.len() {
+            return Err(invalid("every sibling call must settle before completion"));
+        }
+        let mut finished = BTreeMap::new();
+        for (env, value) in completion.finished {
+            if !branch.env_ids.contains(&env) || finished.insert(env, value).is_some() {
+                return Err(invalid(
+                    "finished environments must be unique members of the turn",
+                ));
+            }
+        }
+        let mut branch = self.branches.remove(&branch_id).expect("validated branch");
+        branch.finished = finished;
+        for item in completion.completions {
+            let Request::Tool(request) = self
+                .outstanding
+                .remove(&item.request_id)
+                .expect("validated request")
+            else {
+                unreachable!()
+            };
+            branch
+                .turn_results
+                .insert(request.tool_call.id, item.results.into_iter().collect());
+        }
+        self.advance_turn(branch);
         self.error.clone().map_or(Ok(()), Err)
     }
 
@@ -1235,6 +1342,36 @@ where
             return;
         }
         loop {
+            let node = self.recorded.node(&branch.history_path);
+            if node.tool_finish.is_some()
+                && (node.assistant.is_some() || !node.observations.is_empty())
+            {
+                self.fail(LoopError::HistoryResolution(
+                    "tool completion endpoint contains an assistant turn".into(),
+                ));
+                return;
+            }
+            if !node.user_continuations.is_empty()
+                && (node.user_continuations.len() != 1
+                    || !(node.tool_finish.is_some()
+                        || node
+                            .assistant
+                            .as_ref()
+                            .is_some_and(|m| m.tool_calls.is_empty()))
+                    || node.user_continuations[0].message.role != Role::User
+                    || !node.user_continuations[0].message.tool_calls.is_empty()
+                    || node.user_continuations[0].message.tool_call_id.is_some())
+            {
+                self.fail(LoopError::InvalidUserContinuation);
+                return;
+            }
+            if let Some(finish) = &node.tool_finish {
+                let Some(next) = self.finish_or_continue(branch, finish.value.clone()) else {
+                    return;
+                };
+                branch = next;
+                continue;
+            }
             if let Some(budget) = &self.budget
                 && branch.steps >= budget.max_steps_per_branch
             {
@@ -1244,20 +1381,6 @@ where
                     let content = (budget.exhausted)(branch.steps);
                     self.finish_branch(branch, content, FinishReason::BudgetExhausted);
                 }
-                return;
-            }
-            let node = self.recorded.node(&branch.history_path);
-            if !node.user_continuations.is_empty()
-                && (node.user_continuations.len() != 1
-                    || !node
-                        .assistant
-                        .as_ref()
-                        .is_some_and(|m| m.tool_calls.is_empty())
-                    || node.user_continuations[0].message.role != Role::User
-                    || !node.user_continuations[0].message.tool_calls.is_empty()
-                    || node.user_continuations[0].message.tool_call_id.is_some())
-            {
-                self.fail(LoopError::InvalidUserContinuation);
                 return;
             }
             let Some(message) = node.assistant.clone() else {
@@ -1299,14 +1422,43 @@ where
 
     fn finish_branch(&mut self, branch: Branch<P>, content: P, reason: FinishReason) {
         self.finals.push(FinalBranch {
-            // Initial context can end in an assistant answer. Only accepting a
-            // terminal response at this history position authorizes continuation.
+            // Initial context alone does not authorize continuation. Accepting a
+            // model answer or explicit tool finish at this position does.
             answered: matches!(reason, FinishReason::Answer),
             history_path: branch.history_path,
             branch_id: branch.branch_id,
             env_ids: branch.env_ids,
             content,
+            tool_values: branch.finished,
         });
+    }
+
+    fn finish_or_continue(&mut self, mut branch: Branch<P>, content: P) -> Option<Branch<P>> {
+        let snapshot = &mut self.recorded;
+        let mut node = snapshot.node(&branch.history_path).as_ref().clone();
+        if node.tool_finish.is_some() {
+            node.env_ids.extend(branch.env_ids.clone());
+        }
+        if node.user_continuations.is_empty()
+            && let Some(content) = self.feedback.take()
+        {
+            node.user_continuations.push(UserContinuation {
+                message: MessageEnvelope::user(content),
+                continuation: snapshot.store.put(HistoryNode::default()),
+                resolved_env_id: Some(branch.env_ids[0].clone()),
+            });
+            self.resolve_only = false;
+            self.resolution_base = None;
+        }
+        snapshot.replace_node(&branch.history_path, node.clone());
+        if let Some(edge) = node.user_continuations.first() {
+            branch.messages.push(edge.message.clone());
+            branch.history_path.push(PathStep::User(0));
+            branch.finished.clear();
+            return Some(branch);
+        }
+        self.finish_branch(branch, content, FinishReason::Answer);
+        None
     }
 
     fn handle_llm(
@@ -1381,26 +1533,7 @@ where
         branch.steps += 1;
         branch.messages.push(message.clone());
         if message.tool_calls.is_empty() {
-            let mut node = snapshot.node(&branch.history_path).as_ref().clone();
-            if node.user_continuations.is_empty()
-                && let Some(content) = self.feedback.take()
-            {
-                node.user_continuations.push(UserContinuation {
-                    message: MessageEnvelope::user(content),
-                    continuation: snapshot.store.put(HistoryNode::default()),
-                    resolved_env_id: Some(branch.env_ids[0].clone()),
-                });
-                snapshot.replace_node(&branch.history_path, node.clone());
-                self.resolve_only = false;
-                self.resolution_base = None;
-            }
-            if let Some(edge) = node.user_continuations.first() {
-                branch.messages.push(edge.message.clone());
-                branch.history_path.push(PathStep::User(0));
-                return Some(branch);
-            }
-            self.finish_branch(branch, message.content, FinishReason::Answer);
-            return None;
+            return self.finish_or_continue(branch, message.content);
         }
 
         branch.turn_calls = message.tool_calls;
@@ -1541,7 +1674,7 @@ where
     }
 
     fn advance_turn(&mut self, mut branch: Branch<P>) {
-        let mut groups: IndexMap<Vec<K>, Vec<String>> = IndexMap::new();
+        let mut groups: IndexMap<(Vec<K>, Option<K>), Vec<String>> = IndexMap::new();
         for env in &branch.env_ids {
             let key = branch
                 .turn_calls
@@ -1555,11 +1688,18 @@ where
                     (self.comparison_key)(result)
                 })
                 .collect::<Vec<_>>();
-            groups.entry(key).or_default().push(env.clone());
+            let finish_key = branch
+                .finished
+                .get(env)
+                .map(|value| (self.comparison_key)(value));
+            groups
+                .entry((key, finish_key))
+                .or_default()
+                .push(env.clone());
         }
 
         let split = groups.len() > 1;
-        for (key, env_ids) in groups {
+        for ((key, finish_key), env_ids) in groups {
             let mut messages = branch.messages.clone();
             let mut history_path = branch.history_path.clone();
             let snapshot = &mut self.recorded;
@@ -1575,6 +1715,11 @@ where
                             tool_output: branch.turn_results[&c.id][env].clone(),
                         })
                         .collect(),
+                    tool_finish: branch
+                        .finished
+                        .get(env)
+                        .cloned()
+                        .map(|value| ToolFinish { value }),
                 })
                 .collect();
             // Today's function compares both sides. First existing match wins
@@ -1585,7 +1730,15 @@ where
                     .iter()
                     .map(|o| (self.comparison_key)(&o.tool_output))
                     .collect();
-                old_key == key
+                if old_key != key {
+                    return false;
+                }
+                let endpoint = snapshot.store.load(&edge.continuation);
+                let old_finish = endpoint
+                    .tool_finish
+                    .as_ref()
+                    .map(|finish| (self.comparison_key)(&finish.value));
+                old_finish == finish_key
             });
             if self.resolve_only && matched.is_none() {
                 self.fail(LoopError::FeedbackResolutionMiss);
@@ -1596,7 +1749,10 @@ where
                 node.observations.push(Observation {
                     representative: evidence[0].outputs.clone(),
                     evidence: Vec::new(),
-                    continuation: snapshot.store.put(HistoryNode::default()),
+                    continuation: snapshot.store.put(HistoryNode {
+                        tool_finish: evidence[0].tool_finish.clone(),
+                        ..HistoryNode::default()
+                    }),
                 });
             }
             let edge = &mut node.observations[index];
@@ -1628,6 +1784,12 @@ where
                 history_path,
                 turn_calls: Vec::new(),
                 turn_results: HashMap::new(),
+                finished: branch
+                    .finished
+                    .iter()
+                    .filter(|(env, _)| env_ids.contains(env))
+                    .map(|(env, value)| (env.clone(), value.clone()))
+                    .collect(),
             };
             self.schedule_branch(child);
             if self.error.is_some() {
@@ -1648,7 +1810,14 @@ where
         let mut results = BTreeMap::new();
         for branch in &self.finals {
             for env in &branch.env_ids {
-                results.insert(env.clone(), branch.content.clone());
+                results.insert(
+                    env.clone(),
+                    branch
+                        .tool_values
+                        .get(env)
+                        .unwrap_or(&branch.content)
+                        .clone(),
+                );
             }
         }
         BatchResult {

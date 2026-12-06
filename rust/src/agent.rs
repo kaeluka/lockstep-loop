@@ -2,7 +2,8 @@
 use crate::{
     AgentDescriptor, AgentResolver, AgentSnapshot, BatchLoop, BatchResult, Budget,
     ComparisonKeyFunction, Completion, HistoryNode, LoopConfig, LoopError, MessageEnvelope,
-    Metadata, RecordStore, Request, RequestKind, SubagentTool, ToolSpec, register,
+    Metadata, RecordStore, Request, RequestKind, SubagentTool, ToolBatchCompletion, ToolSpec,
+    register,
 };
 use std::collections::HashSet;
 use std::fmt::Debug;
@@ -258,6 +259,15 @@ where
     }
     pub fn complete(&mut self, completion: Completion<P>) -> Result<(), LoopError> {
         self.engine.complete(completion)?;
+        self.settle();
+        self.error().cloned().map_or(Ok(()), Err)
+    }
+    /// Atomically settle a tool turn, optionally ending it with actual host values.
+    pub fn complete_tool_batch(
+        &mut self,
+        completion: ToolBatchCompletion<P>,
+    ) -> Result<(), LoopError> {
+        self.engine.complete_tool_batch(completion)?;
         self.settle();
         self.error().cloned().map_or(Ok(()), Err)
     }

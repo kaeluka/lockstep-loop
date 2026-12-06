@@ -318,6 +318,7 @@ fn deep_conversation_paths_are_iterative_and_inspection_never_writes_records() {
                 representative: outputs.clone(),
                 evidence: vec![EnvObservation {
                     env_id: "A".into(),
+                    tool_finish: None,
                     outputs,
                 }],
                 continuation: root,
