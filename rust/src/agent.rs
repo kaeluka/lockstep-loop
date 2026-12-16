@@ -1,9 +1,8 @@
 //! Mutable handles over immutable snapshot values. No provider or persistence I/O.
 use crate::{
-    AgentDescriptor, AgentResolver, AgentSnapshot, BatchLoop, BatchResult, Budget,
-    ComparisonKeyFunction, Completion, HistoryNode, LoopConfig, LoopError, MessageEnvelope,
-    Metadata, RecordStore, Request, RequestKind, SubagentTool, ToolBatchCompletion, ToolSpec,
-    register,
+    AgentDescriptor, AgentResolver, AgentSnapshot, BatchLoop, BatchResult, Budget, Completion,
+    HistoryNode, LoopConfig, LoopError, MessageEnvelope, Metadata, RecordStore, Request,
+    RequestKind, SubagentTool, ToolBatchCompletion, ToolSpec, register,
 };
 use std::collections::HashSet;
 use std::fmt::Debug;
@@ -92,41 +91,19 @@ impl<P> Default for RunOptions<P> {
 ///
 /// Multiple live runs are allowed, without exclusive borrows of this handle.
 /// This handle deliberately does not implement Clone. To fork an independent
-/// head, use `Agent::from_snapshot(agent.snapshot(), runtime)` (or the custom-key
-/// variant). Records may be shared; future publications affect only their owner.
+/// head, use `Agent::from_snapshot(agent.snapshot(), runtime)`. Records may be
+/// shared; future publications affect only their owner.
 /// Payload clones must have immutable value semantics.
-pub struct Agent<P, K = P> {
+pub struct Agent<P> {
     head: Arc<Mutex<AgentSnapshot<P>>>,
     runtime: AgentRuntime<P>,
-    comparison_key: Arc<ComparisonKeyFunction<P, K>>,
 }
 
-impl<P> Agent<P, P>
+impl<P> Agent<P>
 where
     P: Clone + Eq + Hash + Debug + 'static,
 {
     pub fn new(config: AgentConfig<P>) -> Result<Self, LoopError> {
-        Self::with_comparison_key(config, Clone::clone)
-    }
-    /// Restore without repeating initial messages/specs or loading history records.
-    pub fn from_snapshot(
-        snapshot: AgentSnapshot<P>,
-        runtime: AgentRuntime<P>,
-    ) -> Result<Self, LoopError> {
-        Self::from_snapshot_by(snapshot, runtime, Clone::clone)
-    }
-}
-
-impl<P, K> Agent<P, K>
-where
-    P: Clone + PartialEq + 'static,
-    K: Eq + Hash + Debug + 'static,
-{
-    /// The key applies to both current outputs and stored representatives.
-    pub fn with_comparison_key(
-        config: AgentConfig<P>,
-        comparison_key: impl Fn(&P) -> K + Send + Sync + 'static,
-    ) -> Result<Self, LoopError> {
         if config.initial_messages.is_empty() {
             return Err(LoopError::EmptyInitialMessages);
         }
@@ -143,17 +120,14 @@ where
         Ok(Self {
             head: Arc::new(Mutex::new(snapshot)),
             runtime: config.runtime,
-            comparison_key: Arc::new(comparison_key),
         })
     }
 
-    /// Restore with a current grouping function; no callable identity/mode gate.
+    /// Restore without repeating initial messages/specs or loading history records.
     /// Matching subagent factories must be supplied; callbacks are never persisted.
-    /// Initial messages and ordered tool specs come exclusively from the snapshot.
-    pub fn from_snapshot_by(
+    pub fn from_snapshot(
         snapshot: AgentSnapshot<P>,
         runtime: AgentRuntime<P>,
-        comparison_key: impl Fn(&P) -> K + Send + Sync + 'static,
     ) -> Result<Self, LoopError> {
         if snapshot.descriptor.initial_messages.is_empty() {
             return Err(LoopError::EmptyInitialMessages);
@@ -167,7 +141,6 @@ where
         Ok(Self {
             head: Arc::new(Mutex::new(snapshot)),
             runtime,
-            comparison_key: Arc::new(comparison_key),
         })
     }
 
@@ -191,7 +164,7 @@ where
         &self,
         environments: Vec<String>,
         options: RunOptions<P>,
-    ) -> Result<AgentRun<P, K>, LoopError> {
+    ) -> Result<AgentRun<P>, LoopError> {
         let snapshot = self.snapshot();
         let mut config = LoopConfig::new(
             snapshot.descriptor.initial_messages.clone(),
@@ -204,13 +177,7 @@ where
         config.agent_resolver = self.runtime.agent_resolver.clone();
         config.budget = options.budget;
         config.feedback = options.feedback;
-        let engine = BatchLoop::build(
-            config,
-            self.comparison_key.clone(),
-            String::new(),
-            false,
-            HashSet::new(),
-        )?;
+        let engine = BatchLoop::build(config, String::new(), false, HashSet::new())?;
         let mut run = AgentRun {
             owner: self.head.clone(),
             engine,
@@ -231,15 +198,14 @@ where
 /// facts, not pending requests or a crash recovery protocol. Request IDs are local
 /// to a run; route completions to their originating run. Use your own Mutex for
 /// cross-thread advancement of one run; no lock spans a run's lifetime.
-pub struct AgentRun<P, K = P> {
+pub struct AgentRun<P> {
     owner: Arc<Mutex<AgentSnapshot<P>>>,
-    engine: BatchLoop<P, K>,
+    engine: BatchLoop<P>,
     published: bool,
 }
-impl<P, K> AgentRun<P, K>
+impl<P> AgentRun<P>
 where
-    P: Clone + 'static,
-    K: Eq + Hash + Debug + 'static,
+    P: Clone + Eq + Hash + Debug + 'static,
 {
     fn settle(&mut self) -> bool {
         let done = self.engine.is_done();

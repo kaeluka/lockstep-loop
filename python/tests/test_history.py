@@ -127,31 +127,26 @@ def test_parallel_branches_never_merge_and_do_not_clobber_history():
         assert not llms
 
 
-def test_comparison_key_applies_to_new_outputs_and_stored_representatives():
-    # Tuple keys cannot equal raw bytes: both sides must pass through the callback.
-    loop = make_loop(("a", "b"), comparison_key=lambda value: (value.strip(),))
-    result, llms = drive(loop, {"a": ((b"one ", b"two "),), "b": ((b"one", b"two"),)}, turns=1)
+def test_equal_byte_outputs_replay_after_storage_roundtrip():
+    loop = make_loop(("a", "b"))
+    values = ((b"one ", b"two "),)
+    result, llms = drive(loop, {"a": values, "b": values}, turns=1)
     assert len(result.classes) == 1
     assert [m.content for m in llms[-1].messages[-2:]] == [b"one ", b"two "]
     edge = result.snapshot.root.observations[0]
     assert edge.representative[1].tool_output == b"two "
-    assert edge.evidence[1].outputs[1].tool_output == b"two"
+    assert edge.evidence[1].outputs[1].tool_output == b"two "
     encoded = {ref: pickle.dumps(node) for ref, node in result.snapshot.store.records().items()}
     restored = AgentSnapshot(
         pickle.loads(pickle.dumps(result.snapshot.descriptor)),
         RecordStore(load=lambda ref: pickle.loads(encoded[ref])),
     )
-    replay, requests = drive(
-        # A fresh lambda with the same semantics must replay; never compare lambda identity.
-        make_loop(("c",), restored, comparison_key=lambda value: (value.strip(),)),
-        {"c": ((b"one\n", b"two\n"),)},
-        turns=1,
-    )
+    replay, requests = drive(make_loop(("c",), restored), {"c": values}, turns=1)
     assert not requests
     assert replay.results == {"c": b"two "}
     assert len(replay.snapshot.root.observations) == 1
     assert len(edge.evidence) == 2  # replay leaves the old snapshot unchanged
-    assert replay.snapshot.root.observations[0].evidence[-1].outputs[1].tool_output == b"two\n"
+    assert replay.snapshot.root.observations[0].evidence[-1].outputs[1].tool_output == b"two "
     assert restored == result.snapshot
 
 
@@ -200,7 +195,7 @@ def test_validation_is_transactional_including_partial_turn_and_grouping_errors(
         assert loop.outstanding_tool == 2
         assert loop.snapshot is snapshot
     with pytest.raises(TypeError):
-        loop.complete(ToolCompletion(second.request_id, (("a", []), ("b", []))))
+        loop.complete(LlmCompletion(second.request_id, "wrong completion kind"))
     assert loop.outstanding_tool == 2
     loop.complete(ToolCompletion(second.request_id, (("a", "2"), ("b", "2"))))
     assert loop.snapshot is snapshot  # partial turn remains a builder
@@ -264,13 +259,13 @@ def test_reverse_branch_completions_keep_siblings_and_never_merge():
     )
 
 
-def test_grouping_callback_failure_is_recoverable_after_partial_tool_completion():
-    def comparison_key(value):
-        if value == "invalid":
-            raise ValueError("cannot group")
-        return value
+@pytest.mark.parametrize("sibling_first", [False, True])
+def test_hash_failure_leaves_tool_completion_correctable(sibling_first):
+    class BrokenHash:
+        def __hash__(self):
+            raise RuntimeError("hash failed")
 
-    loop = make_loop(comparison_key=comparison_key)
+    loop = make_loop()
     request = loop.next_request()
     loop.complete(
         LlmCompletion(
@@ -278,13 +273,16 @@ def test_grouping_callback_failure_is_recoverable_after_partial_tool_completion(
         )
     )
     first, second = loop.next_request(), loop.next_request()
-    loop.complete(ToolCompletion(second.request_id, (("old", "second"),)))
+    if sibling_first:
+        loop.complete(ToolCompletion(second.request_id, (("old", "second"),)))
     snapshot = loop.snapshot
-    with pytest.raises(ValueError, match="cannot group"):
-        loop.complete(ToolCompletion(first.request_id, (("old", "invalid"),)))
+    with pytest.raises(RuntimeError, match="hash failed"):
+        loop.complete(ToolCompletion(first.request_id, (("old", BrokenHash()),)))
     assert loop.snapshot is snapshot
-    assert loop.outstanding_tool == 1
+    assert loop.outstanding_tool == (1 if sibling_first else 2)
     loop.complete(ToolCompletion(first.request_id, (("old", "first"),)))
+    if not sibling_first:
+        loop.complete(ToolCompletion(second.request_id, (("old", "second"),)))
     request = loop.next_request()
     assert [m.content for m in request.messages[-2:]] == ["first", "second"]
     loop.complete(LlmCompletion(request.request_id, "done"))

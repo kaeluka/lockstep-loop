@@ -26,7 +26,7 @@ pub struct OutputRecord<P> {
 pub struct EnvObservation<P> {
     pub env_id: String,
     pub outputs: Vec<OutputRecord<P>>,
-    /// Actual host-declared terminal value, independent of representative substitution.
+    /// Actual host-declared terminal value for this environment.
     #[serde(default = "Option::default", skip_serializing_if = "Option::is_none")]
     pub tool_finish: Option<ToolFinish<P>>,
 }
@@ -64,7 +64,7 @@ pub struct SubagentContract {
 }
 
 /// AgentQuery: child structural configuration, without parent/invocation/environment IDs.
-/// External provider/grouping policy isolation is caller-owned.
+/// External provider policy isolation is caller-owned.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AgentQuery<P> {
     pub initial_messages: Vec<MessageEnvelope<P>>,
@@ -78,9 +78,8 @@ type Resolver<P> =
 /// AgentResolver: caller-owned snapshot revision selection, using the RecordStore loader.
 pub struct AgentResolver<P> {
     pub(crate) resolve: Arc<Resolver<P>>,
-    pub(crate) initial_messages_eq: crate::InitialMessagesEq<P>,
 }
-impl<P: PartialEq> AgentResolver<P> {
+impl<P> AgentResolver<P> {
     pub fn new(
         resolve: impl Fn(&AgentQuery<P>) -> Result<Option<AgentDescriptor<P>>, LoopError>
         + Send
@@ -89,7 +88,6 @@ impl<P: PartialEq> AgentResolver<P> {
     ) -> Self {
         Self {
             resolve: Arc::new(resolve),
-            initial_messages_eq: PartialEq::eq,
         }
     }
 }
@@ -97,7 +95,6 @@ impl<P> Clone for AgentResolver<P> {
     fn clone(&self) -> Self {
         Self {
             resolve: self.resolve.clone(),
-            initial_messages_eq: self.initial_messages_eq,
         }
     }
 }

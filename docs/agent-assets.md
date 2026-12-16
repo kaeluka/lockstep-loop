@@ -57,9 +57,9 @@ Known environment IDs come from the latest selected observation and subsequent
 node visits (or all visits if there was no observation). They are deduplicated for
 the view; exact repeated evidence remains in records. They are not a global latest
 partition or proof that every old member executed new post-feedback tools.
-Feedback provenance is not an environment gate. Equivalent outputs can share a
-conversation using another environment's representative; environment attribution
-is not a cross-environment isolation guarantee.
+Feedback provenance is not an environment gate. Equal outputs can share a
+conversation across environments; environment attribution is not a
+cross-environment isolation guarantee.
 
 Views describe recorded structural leaves, not runtime frontiers. Partially
 collected tool tuples and request queues remain execution state. An open initial
@@ -134,13 +134,12 @@ For advanced lazy/incremental storage (and Rust), save descriptors and individua
 shallow records and attach a `RecordStore` loader. The library owns record
 structure, references, and traversal; the caller owns codecs, backend I/O, and
 durable publication. Restore with `from_snapshot`, reattaching runtime
-factories/resolvers/comparison functions as needed. The entire initial-message
+factories/resolvers as needed. The entire initial-message
 sequence and ordered tool specifications come from the snapshot. Do not persist
 live Agent/AgentRun handles or Conversation views. No general cross-version or
 cross-language wire compatibility is promised.
 
-Runtime callback identity, provider policy, and comparison mode are not persisted
-compatibility keys. [Compatibility and ownership](history-reference.md#compatibility-and-ownership)
+Runtime callback identity and provider policy are not persisted compatibility keys. [Compatibility and ownership](history-reference.md#compatibility-and-ownership)
 remain explicit contracts.
 
 ## End-to-end examples

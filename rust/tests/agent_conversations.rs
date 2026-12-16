@@ -185,7 +185,7 @@ fn feedback_moves_the_leaf_without_mutating_old_conversations_or_overwriting_val
 }
 
 #[test]
-fn conversation_views_retain_lossy_evidence_and_real_null_publications() {
+fn conversation_views_retain_attributed_evidence_and_real_null_publications() {
     let config = LoopConfig::new(
         vec![lockstep_loop::MessageEnvelope::user(Some(
             "inspect".to_owned(),
@@ -193,10 +193,7 @@ fn conversation_views_retain_lossy_evidence_and_real_null_publications() {
         vec!["A".into(), "B".into()],
         vec![spec()],
     );
-    let mut loop_ = BatchLoop::with_comparison_key(config, |p: &Option<String>| {
-        p.as_deref().unwrap_or_default().trim().to_owned()
-    })
-    .unwrap();
+    let mut loop_ = BatchLoop::new(config).unwrap();
     let r = loop_.next_request(RequestKind::Any).unwrap();
     loop_
         .complete(Completion::Llm(LlmCompletion {
@@ -211,7 +208,7 @@ fn conversation_views_retain_lossy_evidence_and_real_null_publications() {
             request_id: r.request_id().into(),
             results: vec![
                 ("A".into(), Some("bytes ".into())),
-                ("B".into(), Some("bytes".into())),
+                ("B".into(), Some("bytes ".into())),
             ],
         }))
         .unwrap();
@@ -236,8 +233,9 @@ fn conversation_views_retain_lossy_evidence_and_real_null_publications() {
         conversation.observations()[0].evidence[1].outputs[0]
             .tool_output
             .as_deref(),
-        Some("bytes")
+        Some("bytes ")
     );
+    assert_eq!(conversation.observations()[0].evidence[1].env_id, "B");
     assert_eq!(conversation.env_ids(), ["A", "B"]);
 }
 

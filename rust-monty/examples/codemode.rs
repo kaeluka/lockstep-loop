@@ -272,7 +272,7 @@ struct Summary {
     code_executions: usize,
 }
 async fn investigate(
-    agent: &Agent<Value, String>,
+    agent: &Agent<Value>,
     model: &Model,
     tool: &CodeModeTool,
     environment: &str,
@@ -360,10 +360,10 @@ async fn main() -> Result<()> {
     let spec = factory
         .tool(tools(files(false), Arc::new(AtomicUsize::new(0))))?
         .spec();
-    let agent = Agent::with_comparison_key(
-        AgentConfig::new(vec![MessageEnvelope::user(json!(PROMPT))], vec![spec]),
-        |v: &Value| v.to_string(),
-    )?;
+    let agent = Agent::new(AgentConfig::new(
+        vec![MessageEnvelope::user(json!(PROMPT))],
+        vec![spec],
+    ))?;
     for (environment, changed, expected_calls) in [
         ("initial", false, 2),
         ("identical", false, 0),
@@ -452,10 +452,10 @@ mod tests {
         let spec = factory
             .tool(tools(files(false), Arc::new(AtomicUsize::new(0))))?
             .spec();
-        let agent = Agent::with_comparison_key(
-            AgentConfig::new(vec![MessageEnvelope::user(json!(PROMPT))], vec![spec]),
-            |v: &Value| v.to_string(),
-        )?;
+        let agent = Agent::new(AgentConfig::new(
+            vec![MessageEnvelope::user(json!(PROMPT))],
+            vec![spec],
+        ))?;
         for (id, changed, fresh) in [
             ("initial", false, 2),
             ("same", false, 0),

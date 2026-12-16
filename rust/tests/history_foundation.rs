@@ -396,8 +396,8 @@ fn simple(envs: &[&str], previous: Option<AgentSnapshot<String>>) -> BatchLoop<S
     })
     .unwrap()
 }
-fn sequential<K: Eq + std::hash::Hash + std::fmt::Debug + 'static>(
-    loop_: &mut BatchLoop<String, K>,
+fn sequential<P: Clone + Eq + std::hash::Hash + std::fmt::Debug + From<String> + 'static>(
+    loop_: &mut BatchLoop<P>,
     values: &[(&str, &str)],
     turns: usize,
 ) -> usize {
@@ -415,7 +415,7 @@ fn sequential<K: Eq + std::hash::Hash + std::fmt::Debug + 'static>(
                 loop_
                     .complete(Completion::Llm(LlmCompletion {
                         request_id: r.request_id,
-                        content: "same final".into(),
+                        content: "same final".to_owned().into(),
                         tool_calls: calls,
                     }))
                     .unwrap();
@@ -424,7 +424,7 @@ fn sequential<K: Eq + std::hash::Hash + std::fmt::Debug + 'static>(
                 let results = r
                     .env_ids
                     .iter()
-                    .map(|env| (env.clone(), values[env.as_str()].to_owned()))
+                    .map(|env| (env.clone(), values[env.as_str()].to_owned().into()))
                     .collect();
                 loop_
                     .complete(Completion::Tool(ToolCompletion {
@@ -593,29 +593,34 @@ fn storage_addresses_are_not_content_hashes_and_writer_reuse_is_rejected() {
     );
 }
 
-#[derive(PartialEq, Eq)]
-struct CollidingKey(bool);
-impl std::fmt::Debug for CollidingKey {
+#[derive(Clone, PartialEq, Eq)]
+struct CollidingPayload(String);
+impl From<String> for CollidingPayload {
+    fn from(value: String) -> Self {
+        Self(value)
+    }
+}
+impl std::fmt::Debug for CollidingPayload {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("same")
     }
 }
-impl std::hash::Hash for CollidingKey {
+impl std::hash::Hash for CollidingPayload {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         std::hash::Hash::hash(&0, state);
     }
 }
 
 #[test]
-fn colliding_comparison_keys_do_not_identify_or_drop_groups() {
+fn colliding_payloads_do_not_identify_or_drop_groups() {
     let config = LoopConfig::new(
-        vec![lockstep_loop::MessageEnvelope::user("inspect".into())],
+        vec![lockstep_loop::MessageEnvelope::user(CollidingPayload(
+            "inspect".into(),
+        ))],
         vec!["a".into(), "b".into()],
         vec![specs()[0].clone()],
     );
-    let mut loop_ =
-        BatchLoop::with_comparison_key(config, |value: &String| CollidingKey(value == "A"))
-            .unwrap();
+    let mut loop_ = BatchLoop::new(config).unwrap();
     sequential(&mut loop_, &[("a", "A"), ("b", "B")], 1);
     let result = loop_.result().unwrap();
     assert_eq!(result.classes.len(), 2);
@@ -625,14 +630,20 @@ fn colliding_comparison_keys_do_not_identify_or_drop_groups() {
         root.observations[0].continuation,
         root.observations[1].continuation
     );
-    assert_eq!(root.observations[0].representative[0].tool_output, "A");
-    assert_eq!(root.observations[1].representative[0].tool_output, "B");
+    assert_eq!(
+        root.observations[0].representative[0].tool_output,
+        CollidingPayload("A".into())
+    );
+    assert_eq!(
+        root.observations[1].representative[0].tool_output,
+        CollidingPayload("B".into())
+    );
     assert_ne!(result.classes[0].id, result.classes[1].id);
 }
 
 #[test]
 fn history_edges_retain_actual_outputs_not_partition_labels() {
-    let mut loop_ = BatchLoop::new(LoopConfig::new(
+    let mut loop_ = BatchLoop::<String>::new(LoopConfig::new(
         vec![lockstep_loop::MessageEnvelope::user("inspect".into())],
         vec!["a".into(), "b".into()],
         vec![specs()[0].clone()],

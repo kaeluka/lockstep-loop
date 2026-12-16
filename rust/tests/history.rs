@@ -46,11 +46,11 @@ fn config(envs: &[&str], snapshot: Option<AgentSnapshot<String>>) -> LoopConfig<
     }
 }
 
-fn drive<K: Eq + Hash + fmt::Debug + 'static>(
-    loop_: &mut BatchLoop<String, K>,
+fn drive<P: Clone + Eq + Hash + fmt::Debug + From<String> + 'static>(
+    loop_: &mut BatchLoop<P>,
     values: &[(&str, &[(&str, &str)])],
     turns: usize,
-) -> Vec<LlmRequest<String>> {
+) -> Vec<LlmRequest<P>> {
     let values: BTreeMap<_, _> = values.iter().copied().collect();
     let mut llms = Vec::new();
     while !loop_.is_done() {
@@ -58,7 +58,7 @@ fn drive<K: Eq + Hash + fmt::Debug + 'static>(
             Request::Llm(r) => {
                 let (content, tool_calls) = if r.stats.depth < turns {
                     (
-                        format!("think {}", r.stats.depth),
+                        format!("think {}", r.stats.depth).into(),
                         vec![
                             ToolCall::new("a", "read", json!({"step": r.stats.depth, "slot": 0})),
                             ToolCall::new("b", "read", json!({"step": r.stats.depth, "slot": 1})),
@@ -91,7 +91,7 @@ fn drive<K: Eq + Hash + fmt::Debug + 'static>(
                             let pair = values[env.as_str()][step];
                             (
                                 env.clone(),
-                                if slot == 0 { pair.0 } else { pair.1 }.to_owned(),
+                                if slot == 0 { pair.0 } else { pair.1 }.to_owned().into(),
                             )
                         })
                         .collect();
@@ -199,15 +199,11 @@ fn concurrent_branches_and_round_trip_keep_all_paths() {
 }
 
 #[test]
-fn comparison_key_applies_to_new_outputs_and_stored_representatives() {
-    // Tuple keys differ from raw strings: both sides must pass through the callback.
-    let mut loop_ = BatchLoop::with_comparison_key(config(&["a", "b"], None), |s: &String| {
-        (s.trim().to_owned(),)
-    })
-    .unwrap();
+fn exact_outputs_share_representatives_and_replay_evidence() {
+    let mut loop_ = BatchLoop::new(config(&["a", "b"], None)).unwrap();
     let llms = drive(
         &mut loop_,
-        &[("a", &[("one ", "two ")]), ("b", &[("one", "two")])],
+        &[("a", &[("one ", "two ")]), ("b", &[("one ", "two ")])],
         1,
     );
     assert_eq!(loop_.result().unwrap().classes.len(), 1);
@@ -218,25 +214,25 @@ fn comparison_key_applies_to_new_outputs_and_stored_representatives() {
     let root = snapshot.root();
     let edge = &root.observations[0];
     assert_eq!(edge.representative[1].tool_output, "two ");
-    assert_eq!(edge.evidence[1].outputs[1].tool_output, "two");
-    // A separately created closure with the same semantics must replay, not match identity.
-    let mut replay =
-        BatchLoop::with_comparison_key(config(&["c"], Some(snapshot.clone())), |s: &String| {
-            (s.trim().to_owned(),)
-        })
-        .unwrap();
-    assert!(drive(&mut replay, &[("c", &[("one\n", "two\n")])], 1).is_empty());
+    assert_eq!(edge.evidence[1].outputs[1].tool_output, "two ");
+    let mut replay = BatchLoop::new(config(&["c"], Some(snapshot.clone()))).unwrap();
+    assert!(drive(&mut replay, &[("c", &[("one ", "two ")])], 1).is_empty());
     assert_eq!(replay.result().unwrap().results["c"], "two ");
     assert_eq!(replay.snapshot().root().observations.len(), 1);
     assert_eq!(
         replay.snapshot().root().observations[0].evidence[2].outputs[1].tool_output,
-        "two\n"
+        "two "
     );
     assert_eq!(edge.evidence.len(), 2);
 }
 
 #[derive(Clone, Eq, PartialEq)]
-struct Collision(&'static str);
+struct Collision(String);
+impl From<String> for Collision {
+    fn from(value: String) -> Self {
+        Self(value)
+    }
+}
 impl fmt::Debug for Collision {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("identical-debug-string")
@@ -250,37 +246,32 @@ impl Hash for Collision {
 
 #[test]
 fn hash_and_debug_collisions_cannot_conflate_records() {
-    let mut loop_ = BatchLoop::with_comparison_key(config(&["a", "b"], None), |s: &String| {
-        if s == "a" {
-            Collision("a")
-        } else {
-            Collision("b")
-        }
-    })
-    .unwrap();
+    let config = |envs: &[&str]| {
+        LoopConfig::new(
+            vec![lockstep_loop::MessageEnvelope::user(Collision(
+                "inspect".into(),
+            ))],
+            envs.iter().map(|env| (*env).into()).collect(),
+            specs(),
+        )
+    };
+    let mut loop_ = BatchLoop::new(config(&["a", "b"])).unwrap();
     drive(&mut loop_, &[("a", &[("a", "a")]), ("b", &[("b", "b")])], 1);
     let result = loop_.result().unwrap();
-    assert_eq!(result.results["a"], "a");
-    assert_eq!(result.results["b"], "b");
+    assert_eq!(result.results["a"], Collision("a".into()));
+    assert_eq!(result.results["b"], Collision("b".into()));
     assert_ne!(result.classes[0].id, result.classes[1].id);
     // Equal hashes/debug strings do not identify refinement groups or history edges.
     assert_eq!(result.classes.len(), 2);
     let snapshot = result.snapshot;
     assert_eq!(snapshot.root().observations.len(), 2);
     for value in ["a", "b"] {
-        let mut replay = BatchLoop::with_comparison_key(
-            config(&["next"], Some(snapshot.clone())),
-            |s: &String| {
-                if s == "a" {
-                    Collision("a")
-                } else {
-                    Collision("b")
-                }
-            },
-        )
-        .unwrap();
+        let mut replay = BatchLoop::new(config(&["next"]).with_snapshot(snapshot.clone())).unwrap();
         assert!(drive(&mut replay, &[("next", &[(value, value)])], 1).is_empty());
-        assert_eq!(replay.result().unwrap().results["next"], value);
+        assert_eq!(
+            replay.result().unwrap().results["next"],
+            Collision(value.into())
+        );
     }
 }
 
@@ -379,7 +370,7 @@ fn structural_checks_final_only_replay_and_fresh_budget() {
         Err(LoopError::IncompatibleHistory)
     ));
     assert!(
-        BatchLoop::with_comparison_key(config(&["new"], Some(snapshot)), Clone::clone)
+        BatchLoop::new(config(&["new"], Some(snapshot)))
             .unwrap()
             .is_done()
     );

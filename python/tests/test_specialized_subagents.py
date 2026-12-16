@@ -488,7 +488,6 @@ def test_registration_rules_legacy_advertisements_and_serial_driver():
     assert result.results == {"e": "imports:done|metrics:done"}
     assert len(result.child_updates) == 2
     assert len(result.snapshot.root.subagents) == 2
-    assert all(not hasattr(u.snapshot.descriptor, "custom_grouping") for u in result.child_updates)
     with pytest.raises(ValueError, match="duplicate tool implementation"):
         run_to_completion(
             initial_messages=(MessageEnvelope(role="user", content="parent-driver"),),

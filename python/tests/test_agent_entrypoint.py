@@ -135,13 +135,12 @@ def test_storage_roundtrip_restores_prompt_specs_lazily_and_retains_opaque_evide
     agent = Agent(
         initial_messages=(MessageEnvelope(role="user", content=b"greetings"),),
         tool_specs=[READ],
-        comparison_key=bytes.strip,
     )
     assert (
         drive(
             agent.start(["a", "b", "other"]),
             {
-                "a": b"hello ",
+                "a": b"hello",
                 "b": b"hello",
                 "other": b"different",
             },
@@ -159,14 +158,14 @@ def test_storage_roundtrip_restores_prompt_specs_lazily_and_retains_opaque_evide
         return pickle.loads(backend[ref])
 
     restored = AgentSnapshot(descriptor, RecordStore(load=load))
-    handle = Agent.from_snapshot(restored, comparison_key=bytes.strip)
+    handle = Agent.from_snapshot(restored)
     assert not loaded
     run = handle.start(["today"])
-    assert drive(run, {"today": b"hello\n"}) == 0
-    assert run.result().results == {"today": b"hello "}
+    assert drive(run, {"today": b"hello"}) == 0
+    assert run.result().results == {"today": b"hello"}
     assert snapshot.root.observations[1].continuation not in loaded
     evidence = handle.snapshot().root.observations[0].evidence
-    assert [e.outputs[0].tool_output for e in evidence] == [b"hello ", b"hello", b"hello\n"]
+    assert [e.outputs[0].tool_output for e in evidence] == [b"hello", b"hello", b"hello"]
     # Persist only new writes while retaining all old records; save/reopen again.
     backend.update(
         {ref: pickle.dumps(node) for ref, node in handle.snapshot().store.records().items()}
@@ -175,7 +174,6 @@ def test_storage_roundtrip_restores_prompt_specs_lazily_and_retains_opaque_evide
         AgentSnapshot(
             pickle.loads(pickle.dumps(handle.snapshot().descriptor)), RecordStore(load=load)
         ),
-        comparison_key=bytes.strip,
     )
     assert drive(reopened.start(["again"]), {"again": b"hello"}) == 0
     assert len(snapshot.root.observations[0].evidence) == 2

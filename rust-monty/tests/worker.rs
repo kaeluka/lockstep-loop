@@ -368,13 +368,10 @@ async fn loop_replays_tools_and_branches_only_on_changed_results() -> TestResult
     let factory = CodeModeFactory::new(worker(), Limits::default()).await?;
     let calls = Arc::new(AtomicUsize::new(0));
     let spec = factory.tool([read_tool(0, calls.clone())])?.spec();
-    let agent = Agent::with_comparison_key(
-        AgentConfig::new(
-            vec![MessageEnvelope::user(json!("Inspect the evidence"))],
-            vec![spec],
-        ),
-        |value: &Value| value.to_string(),
-    )?;
+    let agent = Agent::new(AgentConfig::new(
+        vec![MessageEnvelope::user(json!("Inspect the evidence"))],
+        vec![spec],
+    ))?;
     let old = agent.snapshot();
     for (values, expected_llm) in [([7, 7, 9], 3), ([7, 7, 9], 0), ([7, 7, 11], 1)] {
         let mut run = agent.start(

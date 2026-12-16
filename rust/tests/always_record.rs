@@ -1,7 +1,6 @@
 use lockstep_loop::{
     AgentSnapshot, BatchLoop, Budget, Completion, LlmCompletion, LoopConfig, LoopError, Request,
     RequestKind, SubagentTool, ToolCall, ToolCompletion, ToolSpec, run_to_completion,
-    run_to_completion_by,
 };
 use serde_json::json;
 
@@ -107,7 +106,7 @@ fn constructor_and_sync_driver_publish_immutable_agents() {
 }
 
 #[test]
-fn zero_budget_is_an_open_agent_and_generic_fallback_needs_only_clone() {
+fn zero_budget_is_an_open_agent_and_supports_non_send_payloads() {
     let mut loop_ = BatchLoop::new(config(None, Some(0), "e")).unwrap();
     assert!(loop_.is_done());
     assert!(loop_.next_request(RequestKind::Any).is_none());
@@ -124,17 +123,15 @@ fn zero_budget_is_an_open_agent_and_generic_fallback_needs_only_clone() {
     assert_eq!(resumed.result().unwrap().results["new"], "real answer");
     assert!(result.snapshot().root().assistant.is_none());
 
-    // No PartialEq, Eq, Hash, Debug, Serialize, Send or Sync bound on payloads.
-    #[derive(Clone)]
+    #[derive(Clone, PartialEq, Eq, Hash, Debug)]
     struct Opaque(std::rc::Rc<usize>);
-    let result = run_to_completion_by(
+    let result = run_to_completion(
         vec![lockstep_loop::MessageEnvelope::user(Opaque(
             std::rc::Rc::new(10),
         ))],
         vec!["e".into()],
         |_| vec![],
         |_| panic!("zero budget must not call model"),
-        |p| *p.0,
         Some(Budget::new(0, |steps| Opaque(std::rc::Rc::new(steps)))),
     )
     .unwrap();

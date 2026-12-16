@@ -104,7 +104,7 @@ backend or manual merging. Save independent run snapshots separately if needed.
 All generic payloads, schemas and arguments must be pickleable; errors propagate
 rather than discarding evidence. **Only load trusted pickle data.** Store locks,
 loaders, Agent/AgentRun handles and runtime callbacks are not transported. Supply
-subagent factories/resolvers and comparison functions again to `from_snapshot`
+subagent factories/resolvers again to `from_snapshot`
 where needed. This persists history, not pending requests or crash recovery.
 For durable files, the caller can write a temporary file and atomically replace
 the final path; the core still performs no persistence I/O.
@@ -142,20 +142,20 @@ Full messages, tool calls/arguments and exact per-environment outputs are retain
 Payloads, schemas and arguments are **borrowed immutable-by-contract values**,
 including nested contents and all aliases; the library does not deep-copy them.
 
-### Comparison keys and compatibility
+### Equality and compatibility
 
-Configure `comparison_key` on `Agent(...)` or `Agent.from_snapshot(...)`.
-Default identity requires hashable outputs. A custom function returns hashable
-keys, e.g. `str.strip`. It is applied to **both** current outputs and historical
-representatives, with no function-identity/default-vs-custom gate. Raw evidence
-is never replaced by keys. Stricter keys can branch despite matching an old
-evidence item; coarser keys choose the first matching stored edge without merging.
-Replay retains that edge's historical representative in model context.
+Grouping and replay compare complete, ordered tool-result tuples by value equality.
+Equal tuples share a continuation; differing tuples branch. Hashable values use
+hash-accelerated grouping; unhashable values, including dictionaries and lists,
+use equality comparisons and can require quadratic grouping work. All submitted
+values must remain immutable. Full per-environment evidence remains recorded.
+Tools and subagents can return structured findings, keeping semantic abstraction
+in the application rather than in the core.
 
 Structural checks cover every initial envelope (content, role, metadata, and order),
 ordered tool specs, nested specs/allowlists/depth,
-and actual child factory outputs. Provider/adapter and grouping-policy compatibility
-remain caller-owned. No manual contract/version key or callback registry exists.
+and actual child factory outputs. Provider/adapter compatibility remains
+caller-owned. No manual contract/version key or callback registry exists.
 
 ### Feedback, budgets and failures
 
@@ -219,7 +219,7 @@ initial-message/spec factories are never serialized. Each subagent's
 `build_initial_messages(args)` returns a nonempty sequence of `MessageEnvelope`
 values. `AgentQuery(initial_messages, tools, subagents)` selects a child
 `AgentDescriptor` or None. The shared store must load its records.
-Queries do not include parent identity, environment IDs or grouping mode.
+Queries do not include parent identity or environment IDs.
 Recorded parent invocations pin their child revision; new invocations may consult
 the caller's cache. Child tools rerun and equal child answers need not split parents.
 Nested allowlists and depth caps remain enforced.
@@ -261,8 +261,9 @@ An **asset** is the value the caller wants from a conversation, not another wrap
   `is_complete` remains false and budget completion cannot authorize feedback.
 
 Python exceptions distinguish absence from null; Rust uses `Option` instead.
-Exact per-environment outputs remain distinct from shared historical representatives.
-Environment-hygiene and environment-key-indexed equivalence remain design TODOs.
+Conversation evidence preserves each environment's actual outputs. Equal
+observations can share conversation content across environments; attribution does
+not establish cross-environment isolation.
 
 ## Executable examples and convenience drivers
 

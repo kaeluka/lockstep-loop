@@ -1,9 +1,9 @@
 """Core types and orchestrator for lockstep-loop.
 
 lockstep-loop runs an agent's initial messages across similar, read-only
-environments, sharing LLM work while observation paths remain equivalent:
+environments, sharing LLM work while observation paths remain equal:
 
-1. All environments start in one equivalence class sharing a single LLM
+1. All environments start in one refinement group sharing a single LLM
    conversation.
 2. When the model makes a tool call, the call is evaluated on every
    environment still in the class (SIMD-style fan-out).
@@ -24,15 +24,15 @@ slow provider (or tool) delays only its own branch.
 
 Payloads are opaque: the loop is generic in the content type ``P``, so
 multimodal conversations (content blocks, image bytes) work unchanged.
-Tool results are grouped by value equality and therefore must be hashable,
-unless a ``comparison_key`` function is given.
+Tool results are grouped by value equality. Hashable results use indexed lookup;
+unhashable results are compared directly without interpreting their contents.
 """
 
 from __future__ import annotations
 
 import threading
 from collections import deque
-from collections.abc import Callable, Generator, Hashable, Mapping, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, Generic, Literal, Protocol, TypeAlias, TypeVar, cast, overload
 
@@ -61,6 +61,14 @@ _T = TypeVar("_T")
 
 #: Covariant variant for the ``Tool`` protocol (P only appears in return position).
 P_co = TypeVar("P_co", covariant=True)
+
+
+def _value_hash(value: object) -> int | None:
+    """Use hashes when supported, while propagating other payload failures."""
+    try:
+        return hash(value)
+    except TypeError:
+        return None
 
 
 class Tool(Protocol[P_co]):
@@ -170,7 +178,7 @@ class RequestStats:
 class LlmRequest(Generic[P]):
     """The loop needs one LLM completion for a branch.
 
-    ``env_ids`` is the branch's equivalence class — the whole set of envs
+    ``env_ids`` is the branch's refinement group — the whole set of envs
     this completion rides on."""
 
     request_id: str
@@ -224,9 +232,8 @@ class ToolCompletion(Generic[P]):
     """Fanned-out results answering a ``ToolRequest``.
 
     Exactly one ``(env_id, result)`` pair per env in the request.  Results
-    are compared by value equality and must therefore be hashable, unless
-    the loop was constructed with a ``comparison_key`` function — the escape
-    hatch for grouping values that are deliberately *not* equal.
+    are compared by value equality; hashable and unhashable values are supported.
+    The caller must preserve immutable value semantics for all recorded values.
     """
 
     request_id: str
@@ -322,7 +329,7 @@ class Budget:
 
 @dataclass(frozen=True)
 class EnvClass:
-    """A final equivalence class of environments."""
+    """A final refinement group of environments."""
 
     id: str
     env_ids: tuple[str, ...]
@@ -524,20 +531,17 @@ class BatchLoop(Generic[P]):
     best-effort — the frontier moves while you decide.  Sequential drivers
     get exact, replayable issue order.
 
-    Grouping: ``comparison_key`` maps each raw tool output to a hashable key.
-    The default is identity (exact value equality, requiring hashable payloads).
-    Keys are used both to partition new outputs and to match them against stored
-    representative outputs, applying the same function to both sides. Custom keys
-    can deliberately group unequal payloads. Keys never replace model-visible
-    payloads: replay uses the historical representative and recording retains all
-    raw per-environment evidence. Callable identity is never compared.
+    Grouping uses exact value equality over complete, ordered tool results.
+    Hashes accelerate lookup when available; equality verifies every match.
+    Replay matches results against stored observations. Recording retains
+    per-environment evidence.
 
     Every loop records an immutable ``AgentSnapshot``, including children. Supplying a
-    prior ``AgentSnapshot`` enables replay. External provider/grouping policy is caller-owned.
+    prior ``AgentSnapshot`` enables replay. External provider policy is caller-owned.
 
     Invariants:
         * No token is generated twice for environments that remain in the
-          same equivalence class.
+          same refinement group.
         * Classes only refine (split), never merge.
     """
 
@@ -550,7 +554,6 @@ class BatchLoop(Generic[P]):
         subagent: SubagentTool[P] | None = None,
         subagents: Sequence[SubagentTool[P]] | None = None,
         agent_resolver: AgentResolver[P] | None = None,
-        comparison_key: Callable[[P], Hashable] | None = None,
         budget: Budget | None = None,
         snapshot: AgentSnapshot[P] | None = None,
         record_store: RecordStore[P] | None = None,
@@ -608,9 +611,6 @@ class BatchLoop(Generic[P]):
         self._next_branch = 0
         self._next_child = 0
         self._id_prefix = _id_prefix
-        self._comparison_key: Callable[[P], Hashable] = (
-            comparison_key if comparison_key is not None else lambda v: cast(Hashable, v)
-        )
         self._budget = budget
         self._children: dict[str, _ChildLink[P]] = {}
         self._child_ids: dict[str, _ChildLink[P]] = {}
@@ -705,10 +705,8 @@ class BatchLoop(Generic[P]):
             link = self._child_ids.get(completion.request_id)
             if link is not None:
                 child = link.child
-                # A child final answer becomes a parent tool output. Validate its
-                # grouping contract before fulfilling the child's final request.
                 if isinstance(completion, LlmCompletion) and not completion.tool_calls:
-                    hash(self._comparison_key(completion.content))
+                    _value_hash(completion.content)
                 try:
                     self._in_child(link, lambda child: child.complete(completion))
                 except (FeedbackResolutionError, InvalidHistoryError):
@@ -975,7 +973,7 @@ class BatchLoop(Generic[P]):
             return self._out_llm + self._out_tool
 
     def result(self) -> BatchResult[P]:
-        """The final snapshot, execution-local equivalence classes, and results.
+        """The final snapshot, execution-local refinement groups, and results.
 
         Raises RuntimeError unless the loop is done, or the stored terminal
         execution error when resolution failed. No partial revised result is published.
@@ -1062,6 +1060,8 @@ class BatchLoop(Generic[P]):
                 branch = self._branches[link.branch_id]
                 result = self._in_child(link, lambda child: child.result())
                 results = dict(result.results)
+                for output in results.values():
+                    _value_hash(output)
                 candidate = {**branch.turn_results, link.call.id: results}
                 plan = (
                     self._plan_turn(branch, candidate)
@@ -1141,7 +1141,6 @@ class BatchLoop(Generic[P]):
             tool_specs=child_specs,
             subagents=nested,
             agent_resolver=self._history_resolver,
-            comparison_key=self._comparison_key,
             budget=self._budget,
             snapshot=previous,
             record_store=self._recorded.store,
@@ -1334,9 +1333,9 @@ class BatchLoop(Generic[P]):
                 f"ToolCompletion for {request.request_id} must return exactly one "
                 "result per env in the request"
             )
-        # All fallible grouping/lookup happens before committing even this partial result.
+        # Validate payload hashing before accepting even a partial turn.
         for _, output in completion.results:
-            hash(self._comparison_key(output))
+            _value_hash(output)
         candidate = {**branch.turn_results, request.tool_call.id: dict(completion.results)}
         plan = None
         if len(candidate) == len(branch.turn_calls):
@@ -1349,18 +1348,34 @@ class BatchLoop(Generic[P]):
     def _plan_turn(
         self, branch: _Branch[P], results: dict[str, dict[str, P]]
     ) -> list[tuple[list[str], int | None]]:
-        groups: dict[tuple[Hashable, ...], list[str]] = {}
+        groups: list[tuple[tuple[P, ...], list[str]]] = []
+        buckets: dict[int, list[int]] = {}
+        unhashable: list[int] = []
         for env in branch.env_ids:
-            key = tuple(self._comparison_key(results[c.id][env]) for c in branch.turn_calls)
-            groups.setdefault(key, []).append(env)
+            outputs = tuple(results[c.id][env] for c in branch.turn_calls)
+            fingerprint = _value_hash(outputs)
+            candidates = (
+                range(len(groups))
+                if fingerprint is None
+                else (*buckets.get(fingerprint, ()), *unhashable)
+            )
+            for index in candidates:
+                if outputs == groups[index][0]:
+                    groups[index][1].append(env)
+                    break
+            else:
+                index = len(groups)
+                groups.append((outputs, [env]))
+                if fingerprint is None:
+                    unhashable.append(index)
+                else:
+                    buckets.setdefault(fingerprint, []).append(index)
         node = self._recorded._node(branch.history_path)
         plan: list[tuple[list[str], int | None]] = []
-        for key, envs in groups.items():
+        for outputs, envs in groups:
             match = None
-            # Apply today's function to both sides; first existing match wins
-            # if a coarser function now equates multiple historical edges.
             for index, edge in enumerate(node.observations):
-                if key == tuple(self._comparison_key(o.tool_output) for o in edge.representative):
+                if outputs == tuple(o.tool_output for o in edge.representative):
                     match = index
                     break
             plan.append((envs, match))
@@ -1397,7 +1412,6 @@ class BatchLoop(Generic[P]):
             else:
                 edges[match] = replace(edges[match], evidence=(*edges[match].evidence, *evidence))
             self._set_history_node(path, replace(node, observations=tuple(edges)))
-            # Reuse the historical representative, not today's lossy-equivalent output.
             for call, output in zip(branch.turn_calls, edges[match].representative, strict=True):
                 messages.append(
                     MessageEnvelope(role="tool", content=output.tool_output, tool_call_id=call.id)
@@ -1447,7 +1461,6 @@ def run_batch(
     initial_messages: Sequence[MessageEnvelope[P]],
     env_ids: Sequence[str],
     tool_specs: Sequence[ToolSpec],
-    comparison_key: Callable[[P], Hashable] | None = None,
     budget: Budget | None = None,
     metadata: Any = None,
 ) -> Generator[Request[P] | None, Completion[P] | None, BatchResult[P]]:
@@ -1465,7 +1478,6 @@ def run_batch(
     loop = Agent(
         initial_messages=initial_messages,
         tool_specs=tool_specs,
-        comparison_key=comparison_key,
         metadata=metadata,
     ).start(env_ids, budget=budget)
 
@@ -1493,7 +1505,6 @@ def run_to_completion(
     tools: Callable[[str], Sequence[Tool[P] | SubagentTool[P]]],
     complete_llm: Callable[[LlmRequest[P]], LlmCompletion[P]],
     complete_tool: Callable[[ToolRequest], ToolCompletion[P]] | None = None,
-    comparison_key: Callable[[P], Hashable] | None = None,
     budget: Budget | None = None,
     metadata: Any = None,
 ) -> BatchResult[P]:
@@ -1529,7 +1540,6 @@ def run_to_completion(
         initial_messages=initial_messages,
         tool_specs=specs,
         subagents=subagents,
-        comparison_key=comparison_key,
         metadata=metadata,
     ).start(envs, budget=budget)
     while not loop.done:

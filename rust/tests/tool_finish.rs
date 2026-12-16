@@ -5,21 +5,18 @@ use lockstep_loop::{
 };
 use serde_json::{Value, json};
 
-type Run = AgentRun<Value, String>;
+type Run = AgentRun<Value>;
 fn code_spec() -> ToolSpec {
     ToolSpec::new("code", "execute code", json!({"type":"object"}))
 }
-fn agent() -> Agent<Value, String> {
-    Agent::with_comparison_key(
-        AgentConfig::new(
-            vec![MessageEnvelope::user(json!("task"))],
-            vec![code_spec()],
-        ),
-        Value::to_string,
-    )
+fn agent() -> Agent<Value> {
+    Agent::new(AgentConfig::new(
+        vec![MessageEnvelope::user(json!("task"))],
+        vec![code_spec()],
+    ))
     .unwrap()
 }
-fn start(agent: &Agent<Value, String>, envs: &[&str]) -> Run {
+fn start(agent: &Agent<Value>, envs: &[&str]) -> Run {
     agent
         .start(
             envs.iter().map(|s| s.to_string()).collect(),
@@ -354,35 +351,36 @@ fn one_environment_can_finish_while_another_continues() {
 }
 
 #[test]
-fn coarse_equivalence_preserves_actual_terminal_values_in_results_and_evidence() {
-    let agent = Agent::with_comparison_key(
-        AgentConfig::new(
-            vec![MessageEnvelope::user(json!("task"))],
-            vec![code_spec()],
-        ),
-        |_| "same".into(),
-    )
-    .unwrap();
+fn distinct_terminal_values_split_results_and_evidence_and_replay_exactly() {
+    let agent = agent();
     let mut run = start(&agent, &["a", "b"]);
     propose(&mut run, &["code"]);
     let pending = requests(&mut run);
     finish(&mut run, &pending, &[("a", json!(7)), ("b", json!(8))]);
     let result = run.result().unwrap();
-    assert_eq!(result.classes.len(), 1);
+    assert_eq!(result.classes.len(), 2);
     assert_eq!(result.results["a"], json!(7));
     assert_eq!(result.results["b"], json!(8));
     assert_eq!(
-        result.snapshot.root().observations[0].evidence[1]
+        result.snapshot.root().observations[1].evidence[0]
             .tool_finish
             .as_ref()
             .unwrap()
             .value,
         json!(8)
     );
-    let mut replay = start(&agent, &["c"]);
-    let pending = requests(&mut replay);
-    finish(&mut replay, &pending, &[("c", json!(9))]);
-    assert_eq!(replay.result().unwrap().results["c"], json!(9));
+    for value in [7, 8, 9] {
+        let mut replay = start(&agent, &["c"]);
+        let pending = requests(&mut replay);
+        assert_eq!(pending.len(), 1);
+        finish(&mut replay, &pending, &[("c", json!(value))]);
+        assert!(replay.is_done());
+        assert_eq!(replay.result().unwrap().results["c"], json!(value));
+        assert_eq!(
+            agent.snapshot().root().observations.len(),
+            if value == 9 { 3 } else { 2 }
+        );
+    }
     let snapshot = agent.snapshot();
     assert_eq!(
         snapshot
@@ -402,13 +400,12 @@ fn already_completed_siblings_count_but_unfinished_children_cannot_be_bypassed()
         |_| vec![code_spec()],
         1,
     );
-    let agent = Agent::with_comparison_key(
+    let agent = Agent::new(
         AgentConfig::new(
             vec![MessageEnvelope::user(json!("task"))],
             vec![code_spec()],
         )
         .with_subagents(vec![child]),
-        Value::to_string,
     )
     .unwrap();
     let mut run = start(&agent, &["a"]);
@@ -470,13 +467,12 @@ fn mismatching_observation_does_not_load_its_unselected_terminal_record() {
         );
         records[reference].clone()
     });
-    let restored = Agent::from_snapshot_by(
+    let restored = Agent::from_snapshot(
         lockstep_loop::AgentSnapshot {
             descriptor: snapshot.descriptor.clone(),
             store,
         },
         AgentRuntime::default(),
-        Value::to_string,
     )
     .unwrap();
     let mut replay = start(&restored, &["b"]);
@@ -541,13 +537,12 @@ fn immutable_record_roundtrip_can_resume_feedback_without_synthetic_messages() {
     let store = lockstep_loop::RecordStore::with_loader("restored", move |r| {
         std::sync::Arc::new(serde_json::from_slice::<HistoryNode<Value>>(&records[r]).unwrap())
     });
-    let restored = Agent::from_snapshot_by(
+    let restored = Agent::from_snapshot(
         lockstep_loop::AgentSnapshot {
             descriptor: snapshot.descriptor.clone(),
             store,
         },
         AgentRuntime::default(),
-        Value::to_string,
     )
     .unwrap();
     let mut run = restored

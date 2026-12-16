@@ -69,86 +69,36 @@ def test_changed_tool_implementation_same_output_reuses_different_output_branche
         )
 
 
-def test_provider_and_custom_grouping_policy_are_external_not_inferred():
-    old, _ = drive(config(comparison_key=str.strip), lambda _: "same ")
+def test_provider_policy_is_external_not_inferred():
+    old, _ = drive(config(), lambda _: "same")
+    before = old.snapshot.root
 
     def changed_provider(_):
         raise AssertionError("external provider change does not invalidate recorded turns")
 
-    replay, count = drive(
-        config(snapshot=old.snapshot, comparison_key=lambda value: value.strip().lower()),
-        lambda _: "SAME",
-        changed_provider,
-    )
-    assert count == 0 and replay.results == old.results
-    evidence = replay.snapshot.root.observations[0].evidence
-    assert [e.outputs[0].tool_output for e in evidence] == ["same ", "SAME"]
-    # Neither mode nor function identity is checked: today's function compares
-    # raw outputs to historical representatives. Provider policy remains external.
-    exact, count = drive(config(snapshot=old.snapshot), lambda _: "same ", changed_provider)
-    assert count == 0 and exact.results == old.results
-
-
-@pytest.mark.parametrize("initial_custom", [False, True])
-def test_default_and_custom_identity_reuse_each_other(initial_custom):
-    identity = lambda value: value  # noqa: E731
-    old, _ = drive(
-        config(comparison_key=identity if initial_custom else None),
-        lambda _: "same",
-    )
-    before = old.snapshot.root
-    replay, count = drive(
-        config(snapshot=old.snapshot, comparison_key=None if initial_custom else identity),
-        lambda _: "same",
-    )
+    replay, count = drive(config(snapshot=old.snapshot), lambda _: "same", changed_provider)
     assert count == 0 and replay.results == old.results
     assert old.snapshot.root == before and len(before.observations[0].evidence) == 1
     assert len(replay.snapshot.root.observations[0].evidence) == 2
-    assert not hasattr(replay.snapshot.descriptor.query(), "custom_grouping")
 
 
-@pytest.mark.parametrize("strict", [None, lambda value: value])
-def test_stricter_keys_match_representatives_not_old_evidence(strict):
-    old, _ = drive(config(comparison_key=str.strip), lambda _: "same ")
-    grouped, count = drive(
-        config(snapshot=old.snapshot, comparison_key=str.strip), lambda _: "same"
-    )
-    assert count == 0
-    before = grouped.snapshot.root
-    # "same" is in historical evidence but differs from the representative "same ".
-    changed, count = drive(
-        config(snapshot=grouped.snapshot, comparison_key=strict),
-        lambda _: "same",
-        lambda r: "strict:" + r.messages[-1].content,
-    )
-    assert count == 1 and changed.results == {"e": "strict:same"}
-    assert len(changed.snapshot.root.observations) == 2
-    assert grouped.snapshot.root == before and len(old.snapshot.root.observations) == 1
-    assert [e.outputs[0].tool_output for e in before.observations[0].evidence] == ["same ", "same"]
-    assert changed.snapshot.root.observations[1].representative[0].tool_output == "same"
-    assert next(grouped.snapshot.conversations()).messages[-2].content == "same "
-
-
-def test_coarser_keys_choose_first_existing_edge_without_merging_history():
+def test_case_and_whitespace_differences_create_distinct_replay_paths():
     first, _ = drive(config(), lambda _: "A", lambda _: "first")
-    old, count = drive(config(snapshot=first.snapshot), lambda _: "a", lambda _: "second")
+    second, count = drive(config(snapshot=first.snapshot), lambda _: "a", lambda _: "second")
     assert count == 1
-    before = old.snapshot.root
-    replay, count = drive(
-        config(snapshot=old.snapshot, comparison_key=lambda v: v.strip().lower()), lambda _: "a "
-    )
-    assert count == 0 and replay.results == {"e": "first"}
-    edges = replay.snapshot.root.observations
-    assert len(edges) == 2 and edges[1] == before.observations[1]
-    assert [e.outputs[0].tool_output for e in edges[0].evidence] == ["A", "a "]
-    assert edges[0].representative[0].tool_output == "A"
-    assert next(replay.snapshot.conversations()).messages[-2].content == "A"
-    assert old.snapshot.root == before and len(first.snapshot.root.observations) == 1
-    exact, count = drive(config(snapshot=replay.snapshot), lambda _: "a")
-    assert count == 0 and exact.results == {"e": "second"}
+    before = second.snapshot.root
+    third, count = drive(config(snapshot=second.snapshot), lambda _: "a ", lambda _: "third")
+    assert count == 1 and third.results == {"e": "third"}
+    edges = third.snapshot.root.observations
+    assert len(edges) == 3 and edges[:2] == before.observations
+    assert [edge.representative[0].tool_output for edge in edges] == ["A", "a", "a "]
+    assert second.snapshot.root == before and len(first.snapshot.root.observations) == 1
+    for output, answer in (("A", "first"), ("a", "second"), ("a ", "third")):
+        replay, count = drive(config(snapshot=third.snapshot), lambda _, value=output: value)
+        assert count == 0 and replay.results == {"e": answer}
 
 
-def test_child_query_and_execution_do_not_distinguish_default_from_custom_identity():
+def test_child_query_and_execution_reuse_equal_observations():
     tool = SubagentTool(
         "child",
         "",
@@ -165,7 +115,7 @@ def test_child_query_and_execution_do_not_distinguish_default_from_custom_identi
         queries.append(query)
         return selected if selected is not None and query == selected.query() else None
 
-    for grouping in (None, lambda v: v, None):
+    for _ in range(3):
         loop = BatchLoop(
             initial_messages=(MessageEnvelope(role="user", content="parent"),),
             env_ids=["e"],
@@ -173,7 +123,6 @@ def test_child_query_and_execution_do_not_distinguish_default_from_custom_identi
             subagents=[tool],
             agent_resolver=resolve,
             record_store=store,
-            comparison_key=grouping,
         )
         r = loop.next_request()
         loop.complete(LlmCompletion(r.request_id, "delegate", (ToolCall("c", "child", {}),)))

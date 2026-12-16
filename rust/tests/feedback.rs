@@ -635,12 +635,8 @@ fn opaque_null_feedback_presence_and_constructor_limits() {
 }
 
 #[test]
-fn lossy_grouping_keeps_actual_evidence_and_shared_feedback_context() {
-    let mut loop_ =
-        BatchLoop::with_comparison_key(config(&["A", "B"], None, None), |s: &String| {
-            s.trim().to_owned()
-        })
-        .unwrap();
+fn equal_outputs_keep_attributed_evidence_and_shared_feedback_context() {
+    let mut loop_ = BatchLoop::new(config(&["A", "B"], None, None)).unwrap();
     let request = next_llm(&mut loop_);
     loop_.complete(Completion::Llm(model(&request))).unwrap();
     let request = next_tool(&mut loop_);
@@ -649,7 +645,7 @@ fn lossy_grouping_keeps_actual_evidence_and_shared_feedback_context() {
             request_id: request.request_id,
             results: vec![
                 ("A".into(), "shared ".into()),
-                ("B".into(), "shared".into()),
+                ("B".into(), "shared ".into()),
             ],
         }))
         .unwrap();
@@ -660,16 +656,12 @@ fn lossy_grouping_keeps_actual_evidence_and_shared_feedback_context() {
             OLD.into(),
         )))
         .unwrap();
-    let mut feedback = BatchLoop::with_comparison_key(
-        config(&["B"], Some(loop_.snapshot()), Some(NOTE)),
-        |s: &String| s.trim().to_owned(),
-    )
-    .unwrap();
+    let mut feedback = BatchLoop::new(config(&["B"], Some(loop_.snapshot()), Some(NOTE))).unwrap();
     let tool = next_tool(&mut feedback);
     feedback
         .complete(Completion::Tool(ToolCompletion {
             request_id: tool.request_id,
-            results: vec![("B".into(), "shared\n".into())],
+            results: vec![("B".into(), "shared ".into())],
         }))
         .unwrap();
     let request = next_llm(&mut feedback);
@@ -688,18 +680,22 @@ fn lossy_grouping_keeps_actual_evidence_and_shared_feedback_context() {
             .unwrap()
             .outputs[0]
             .tool_output,
-        "shared\n"
+        "shared "
     );
-    let mut replay = BatchLoop::with_comparison_key(
-        config(&["C"], Some(snapshot.clone()), None),
-        |s: &String| s.trim().to_owned(),
-    )
-    .unwrap();
+    assert_eq!(
+        snapshot.root().observations[0]
+            .evidence
+            .iter()
+            .map(|e| e.env_id.as_str())
+            .collect::<Vec<_>>(),
+        ["A", "B", "B"]
+    );
+    let mut replay = BatchLoop::new(config(&["C"], Some(snapshot.clone()), None)).unwrap();
     let tool = next_tool(&mut replay);
     replay
         .complete(Completion::Tool(ToolCompletion {
             request_id: tool.request_id,
-            results: vec![("C".into(), "shared\t".into())],
+            results: vec![("C".into(), "shared ".into())],
         }))
         .unwrap();
     assert!(replay.is_done());
@@ -711,7 +707,7 @@ fn lossy_grouping_keeps_actual_evidence_and_shared_feedback_context() {
             .unwrap()
             .outputs[0]
             .tool_output,
-        "shared\n"
+        "shared "
     );
 }
 

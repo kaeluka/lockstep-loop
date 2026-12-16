@@ -116,11 +116,10 @@ unrelated writes. Persist records before publishing the descriptor. The library
 owns immutable records, references, snapshots, and traversal;
 the caller owns codecs, filesystem/blob/database backends, and durable publication.
 The core performs no backend I/O. No manual version key is needed: pure tools are rerun, so implementation changes either
-preserve observations (reuse) or change them (branch). The current grouping function
-compares fresh outputs and recorded representatives; default/custom mode and
-function identity are not cache keys. Coarser keys select the first matching stored
-edge without merging history. External provider/grouping policy and cache isolation
-remain caller responsibilities. This is observation-based reuse, not
+preserve observations (reuse) or change them (branch). Complete, ordered tool-result
+tuples share a continuation only when their values are equal. Tools and subagents
+can return structured findings to keep domain-specific abstraction outside the core.
+External provider policy and cache isolation remain caller responsibilities. This is observation-based reuse, not
 semantic similarity search, model training, or a guarantee of exhaustive research.
 
 **Warning — overlapping runs:** Each start captures the current root. Histories

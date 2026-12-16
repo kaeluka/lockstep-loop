@@ -110,22 +110,18 @@ def test_empty_and_completed_snapshots_support_dump_load_and_from_snapshot(proto
     assert roundtrip(agent.snapshot(), protocol).root == agent.snapshot().root
 
 
-def test_opaque_provider_payloads_and_unequal_evidence_survive_without_callbacks(protocol):
-    key = lambda payload: payload["text"].strip()  # noqa: E731
-    with pytest.raises((AttributeError, pickle.PicklingError)):
-        pickle.dumps(key)
+def test_opaque_provider_payloads_and_per_environment_evidence_survive_roundtrip(protocol):
     prompt = {"text": "prompt", "content_blocks": (b"\x00\xffimage",)}
     agent = Agent(
         initial_messages=(MessageEnvelope(role="user", content=prompt),),
         tool_specs=[READ],
-        comparison_key=key,
     )
     run = agent.start(["a", "b"])
     assistant = {"text": "reasoning", "provider": {"encrypted": b"\xfe\x00", "usage": 42}}
     calls = (ToolCall("x", "read", {"opaque": b"\xff"}), ToolCall("y", "read", {}))
     run.complete(LlmCompletion(run.next_request().request_id, assistant, calls))
     tools = [run.next_request(), run.next_request()]
-    outputs = ({"text": "same ", "bytes": b"a\x00"}, {"text": "same", "bytes": b"b\xff"})
+    outputs = ({"text": "same", "bytes": b"a\x00"}, {"text": "same", "bytes": b"a\x00"})
     for r in reversed(tools):
         run.complete(ToolCompletion(r.request_id, (("b", outputs[1]), ("a", outputs[0]))))
     answer = {"text": "answer", "raw_response": (b"opaque", {"extra": [1, 2]})}
@@ -139,13 +135,8 @@ def test_opaque_provider_payloads_and_unequal_evidence_survive_without_callbacks
     evidence = asset.observations[0].evidence
     assert [e.outputs[0].tool_output for e in evidence] == list(outputs)
     assert evidence[0].outputs[0].tool_output is evidence[0].outputs[1].tool_output
-    # Grouping is runtime policy: restoring a snapshot does not restore this lambda.
-    default_run = Agent.from_snapshot(restored).start(["new"])
-    tool = default_run.next_request()
-    with pytest.raises(TypeError, match="unhashable"):
-        default_run.complete(ToolCompletion(tool.request_id, (("new", outputs[0]),)))
-    replay = Agent.from_snapshot(restored, comparison_key=key).start(["new"])
-    new_output = {"text": "same\n", "bytes": b"new"}
+    replay = Agent.from_snapshot(restored).start(["new"])
+    new_output = {"text": "same", "bytes": b"a\x00"}
     for _ in range(2):
         r = replay.next_request()
         assert not isinstance(r, LlmRequest)

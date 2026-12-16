@@ -1,7 +1,7 @@
 use lockstep_loop::{
     BatchLoop, Budget, Completion, FunctionTool, LlmCompletion, LoopConfig, LoopError,
     MessageEnvelope, Request, RequestKind, SubagentTool, ToolCall, ToolCompletion, ToolEntry,
-    ToolSpec, run_to_completion, run_to_completion_by,
+    ToolSpec, run_to_completion,
 };
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -158,9 +158,9 @@ fn opaque_byte_payloads_group_by_value() {
 }
 
 #[test]
-fn custom_grouping_can_merge_unequal_values() {
+fn whitespace_differences_split_even_when_final_answers_agree() {
     let data = BTreeMap::from([("a", "result v1\n"), ("b", "result v1")]);
-    let result = run_to_completion_by(
+    let result = run_to_completion(
         vec![lockstep_loop::MessageEnvelope::user("x".to_owned())],
         vec!["a".to_owned(), "b".to_owned()],
         |env| vec![constant_tool("t", data[env].to_owned())],
@@ -175,13 +175,15 @@ fn custom_grouping_can_merge_unequal_values() {
                 LlmCompletion::final_answer(&request.request_id, "fin".to_owned())
             }
         },
-        |value: &String| value.trim().to_owned(),
         None,
     )
     .unwrap();
 
-    assert_eq!(result.classes.len(), 1);
-    assert_eq!(result.classes[0].env_ids, ["a", "b"]);
+    assert_eq!(result.classes.len(), 2);
+    assert_eq!(result.classes[0].env_ids, ["a"]);
+    assert_eq!(result.classes[1].env_ids, ["b"]);
+    assert_eq!(result.results["a"], "fin");
+    assert_eq!(result.results["b"], "fin");
 }
 
 #[test]

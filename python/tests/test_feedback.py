@@ -379,25 +379,27 @@ def test_opaque_null_feedback_presence_and_constructor_limits():
             BatchLoop(**config)
 
 
-def test_lossy_grouping_keeps_actual_evidence_and_shared_feedback_context():
+def test_equal_outputs_keep_per_environment_evidence_and_shared_feedback_context():
     result, _, _ = drive(
-        loop_for(("A", "B"), comparison_key=str.strip),
+        loop_for(("A", "B")),
         {
-            "A": {"read": "shared "},
+            "A": {"read": "shared"},
             "B": {"read": "shared"},
         },
     )
-    loop = loop_for(("B",), result.snapshot, Feedback(NOTE), comparison_key=str.strip)
-    loop.complete(output_for(loop.next_request(), {"B": {"read": "shared\n"}}))
+    loop = loop_for(("B",), result.snapshot, Feedback(NOTE))
+    loop.complete(output_for(loop.next_request(), {"B": {"read": "shared"}}))
     request = loop.next_request()
-    assert request.messages[2].content == "shared "  # historical representative
+    assert request.messages[2].content == "shared"
     loop.complete(LlmCompletion(request.request_id, OLD))
     snapshot = loop.snapshot
-    assert snapshot.root.observations[0].evidence[-1].outputs[0].tool_output == "shared\n"
-    replay = loop_for(("C",), snapshot, comparison_key=str.strip)
-    replay.complete(output_for(replay.next_request(), {"C": {"read": "shared\t"}}))
+    evidence = snapshot.root.observations[0].evidence
+    assert [item.env_id for item in evidence] == ["A", "B", "B"]
+    assert all(item.outputs[0].tool_output == "shared" for item in evidence)
+    replay = loop_for(("C",), snapshot)
+    replay.complete(output_for(replay.next_request(), {"C": {"read": "shared"}}))
     assert replay.done and replay.result().results == {"C": OLD}
-    assert snapshot.root.observations[0].evidence[-1].outputs[0].tool_output == "shared\n"
+    assert snapshot.root.observations[0].evidence == evidence
 
 
 def test_ambiguous_user_edges_are_rejected_not_implicitly_merged():

@@ -163,9 +163,9 @@ fn overlaps_both_completion_orders_last_wins_and_old_inspection_never_republishe
 
 #[test]
 fn storage_roundtrip_lazy_restore_uses_snapshot_configuration_and_raw_evidence() {
-    let agent = Agent::with_comparison_key(config(), |s: &String| s.trim().to_owned()).unwrap();
+    let agent = Agent::new(config()).unwrap();
     drive(&mut start(&agent, "a"), "hello ");
-    drive(&mut start(&agent, "b"), "hello");
+    drive(&mut start(&agent, "b"), "hello ");
     drive(&mut start(&agent, "other"), "different");
     let old = agent.snapshot();
     let mut backend: BTreeMap<_, _> = old
@@ -186,13 +186,10 @@ fn storage_roundtrip_lazy_restore_uses_snapshot_configuration_and_raw_evidence()
             Arc::new(serde_json::from_slice(&records[r]).unwrap())
         }),
     };
-    let restored = Agent::from_snapshot_by(snapshot, AgentRuntime::default(), |s: &String| {
-        s.trim().to_owned()
-    })
-    .unwrap();
+    let restored = Agent::from_snapshot(snapshot, AgentRuntime::default()).unwrap();
     assert!(loaded.lock().unwrap().is_empty());
     let mut run = start(&restored, "today");
-    assert_eq!(drive(&mut run, "hello\n"), 0);
+    assert_eq!(drive(&mut run, "hello "), 0);
     assert_eq!(run.result().unwrap().results["today"], "hello ");
     assert!(
         !loaded
@@ -206,7 +203,7 @@ fn storage_roundtrip_lazy_restore_uses_snapshot_configuration_and_raw_evidence()
         .iter()
         .map(|e| e.outputs[0].tool_output.clone())
         .collect();
-    assert_eq!(values, ["hello ", "hello", "hello\n"]);
+    assert_eq!(values, ["hello ", "hello ", "hello "]);
     backend.extend(
         current
             .store
@@ -214,7 +211,7 @@ fn storage_roundtrip_lazy_restore_uses_snapshot_configuration_and_raw_evidence()
             .into_iter()
             .map(|(r, n)| (r, serde_json::to_vec(&n).unwrap())),
     );
-    let reopened = Agent::from_snapshot_by(
+    let reopened = Agent::from_snapshot(
         AgentSnapshot {
             descriptor: serde_json::from_slice(&serde_json::to_vec(&current.descriptor).unwrap())
                 .unwrap(),
@@ -223,10 +220,9 @@ fn storage_roundtrip_lazy_restore_uses_snapshot_configuration_and_raw_evidence()
             }),
         },
         AgentRuntime::default(),
-        |s: &String| s.trim().to_owned(),
     )
     .unwrap();
-    assert_eq!(drive(&mut start(&reopened, "again"), "hello"), 0);
+    assert_eq!(drive(&mut start(&reopened, "again"), "hello "), 0);
     assert_eq!(old.root().observations[0].evidence.len(), 2);
 }
 

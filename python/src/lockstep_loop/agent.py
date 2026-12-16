@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import threading
-from collections.abc import Callable, Hashable, Sequence
+from collections.abc import Sequence
 from typing import Any, Generic, Literal, overload
 
 from .core import (
@@ -43,7 +43,6 @@ class Agent(Generic[P]):
         tool_specs: Sequence[ToolSpec],
         subagents: Sequence[SubagentTool[P]] = (),
         agent_resolver: AgentResolver[P] | None = None,
-        comparison_key: Callable[[P], Hashable] | None = None,
         record_store: RecordStore[P] | None = None,
         metadata: Any = None,
     ) -> None:
@@ -56,7 +55,6 @@ class Agent(Generic[P]):
         )
         self._subagents = definitions
         self._resolver = agent_resolver
-        self._comparison_key = comparison_key
         self._metadata = metadata
         self._lock = threading.Lock()
 
@@ -67,7 +65,6 @@ class Agent(Generic[P]):
         *,
         subagents: Sequence[SubagentTool[P]] = (),
         agent_resolver: AgentResolver[P] | None = None,
-        comparison_key: Callable[[P], Hashable] | None = None,
         metadata: Any = None,
     ) -> Agent[P]:
         """Attach runtime callbacks to a snapshot, without loading any records.
@@ -88,7 +85,6 @@ class Agent(Generic[P]):
         agent._head = snapshot
         agent._subagents = definitions
         agent._resolver = agent_resolver
-        agent._comparison_key = comparison_key
         agent._metadata = metadata
         agent._lock = threading.Lock()
         return agent
@@ -125,7 +121,6 @@ class Agent(Generic[P]):
             tool_specs=snapshot.descriptor.tools,
             subagents=self._subagents,
             agent_resolver=self._resolver,
-            comparison_key=self._comparison_key,
             snapshot=snapshot,
             feedback=feedback,
             budget=budget,

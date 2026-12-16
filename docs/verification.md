@@ -5,8 +5,7 @@
 ## What the current API documentation claims
 
 The [domain model](../AGENTS.md#domain-concepts-and-operations) defines the intended
-contracts. API documentation distinguishes implemented behavior from open work,
-including environment hygiene under custom equivalence.
+contracts. API documentation distinguishes implemented behavior from open work.
 
 lockstep-loop is a domain-neutral investigation state machine. Product ratings,
 study documents, supplier packets, contracts, datasets, and repository snapshots
@@ -31,10 +30,10 @@ The documentation preserves these boundaries:
   Python can roll back replay-time child compatibility mismatches and retry the
   pending completion; Rust recorded-turn incompatibility is terminal. Neither
   accepts incompatible history.
-- Sharing follows tool-result equivalence, not topical similarity or equal final
-  answers. Tools still run per environment; split groups do not remerge.
-  Custom equivalence intentionally shares representative content while retaining
-  actual outputs; it does not establish cross-environment isolation.
+- Sharing follows equality of complete, ordered tool-result tuples, not topical
+  similarity or equal final answers. Tools still run per environment; split groups
+  do not remerge. Equal child findings can keep a parent grouped despite divergent
+  child investigations. Shared history does not establish cross-environment isolation.
 - There is no separate partition tree. Flat result classes describe the current
   execution, not every environment recorded in history.
 - Replay does not guarantee coverage. Missing investigative steps need evaluation,
@@ -72,10 +71,9 @@ new test run occurred whenever this document was edited.
 | Rust snapshot-relative exact record export, equal-root no-load fast path, explicit base-index costs, DAG sharing, concurrent forks, deep traversal, and lazy roundtrips | [Rust snapshot records](../rust/tests/snapshot_records.rs) |
 | No keys needed; implementation changes reuse or branch; external policy is caller-owned | [Python structural reuse](../python/tests/test_structural_reuse.py), [Rust structural reuse](../rust/tests/structural_reuse.rs), specialist suites |
 
-Structural-reuse suites verify default/custom identity reuse in both directions,
-stricter-key misses against representatives rather than old evidence, coarser-key
-first-existing-edge selection, preserved representative context and fresh evidence,
-unchanged old roots, and mode-independent child lookup.
+Structural-reuse suites verify reuse for equal observations, branching for
+changed observations, preserved conversation context and fresh evidence,
+unchanged old roots, and independent child lookup.
 
 ## Required regression coverage
 
@@ -85,7 +83,7 @@ model. This checklist specifies required coverage, not a report of a new test ru
 - Unchanged observations reuse recorded reasoning with zero new model requests,
   including changed tool implementations and changed parent initial messages for
   child lookup.
-- External provider/grouping policy remains caller-owned, while structural
+- External provider policy remains caller-owned, while structural
   incompatibilities are rejected.
 - Nonempty ordered initial messages, including system messages and opaque content,
   survive requests, conversation inspection, child lookup, and storage round trips.
@@ -101,10 +99,9 @@ model. This checklist specifies required coverage, not a report of a new test ru
 - Changed results branch at the first divergence, including previously
   non-splitting turns.
 - Old snapshots remain unchanged, and both old and new paths remain reusable.
-- Default/custom identity replay works in both directions, including child
-  lookup; stricter keys branch and coarser keys select the first existing match
-  deterministically.
-- Full evidence survives replay, including custom grouping and opaque messages.
+- Equality governs fresh refinement and replay, including ordered multi-tool
+  tuples, opaque values, and distinct values with colliding hashes.
+- Full evidence survives replay, including opaque messages.
 - Parallel/multi-tool completions work in arbitrary order.
 - Invalid completions leave pending work recoverable. Python callback exceptions
   and detected child compatibility mismatches during replay can roll back the
@@ -174,5 +171,5 @@ review, establish product suitability, or validate third-party tool purity.
 Real deployment requires application-level evaluation and stable evidence. Tool
 contracts, immutable message ownership, and correct durable publication remain
 caller responsibilities. No general cross-version wire promise, in-flight crash
-recovery, automatic root merging, cross-environment isolation under custom
-equivalence, or dependency propagation is claimed.
+recovery, automatic root merging, cross-environment isolation, or dependency
+propagation is claimed.

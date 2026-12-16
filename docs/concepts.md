@@ -74,9 +74,7 @@ tool work or guarantee unique generated tokens globally.
 
 The drawing abbreviates evidence; the recorded agent does not. It keeps full
 messages, call arguments, and actual per-environment tool outputs, not hash-only
-summaries. Default grouping uses value equality. Explicit custom grouping can
-share unequal outputs while retaining exact evidence separately from the
-representative content used in the conversation.
+summaries. Grouping uses value equality of complete, ordered tool-result tuples.
 
 ## New evidence follows recorded reasoning
 
@@ -102,11 +100,9 @@ Python snapshots directly, or persist descriptors/records for lazy or incrementa
 storage. Changed initial-message sequences or tool specs require compatible
 history selection or a fresh investigation. Pure tool implementation changes need
 no version bump: tools rerun, matching outputs reuse, different outputs branch.
-External provider and custom grouping policy isolation remains caller-owned;
-this is not fuzzy caching. Current grouping compares fresh outputs and historical
-representatives, regardless of the function used to record them. Stricter keys can
-branch; coarser keys choose the first matching stored continuation without merging
-history. Full new evidence and the original representative context are preserved.
+External provider policy and cache isolation remain caller-owned. Replay matches
+fresh tool-result tuples against recorded values by equality. Full new evidence
+and the recorded conversation context are preserved.
 
 The cache validates only what was observed. If units matter but no tool checked
 them, replay cannot discover that omission. That is where evaluation and feedback

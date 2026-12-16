@@ -111,18 +111,17 @@ Rust's `AgentRun::complete_tool_batch(ToolBatchCompletion { completions, finishe
 (and `BatchLoop` equivalent) atomically accepts the remaining real observations of
 one tool turn and optional per-environment final values. It cannot bypass unfinished
 siblings. Continuing environments and finished environments refine separately;
-terminal values use the same caller-supplied equivalence policy as observations.
+terminal values are compared by value equality, as are observations.
 
 The observation successor has `HistoryNode.tool_finish: Option<ToolFinish<P>>`,
 where `ToolFinish { value }` distinguishes an actual null value from absence. It
 has no fabricated assistant message. `EnvObservation.tool_finish` stores actual
 per-environment terminal values; the endpoint holds the historical representative.
-The current run's results retain actual terminal values even when equivalence
-permits different values to share the endpoint. Both optional fields default to
-absence when decoding older Rust records and are omitted when absent.
+The current run's results retain actual terminal values. Both optional fields
+are omitted when absent.
 
 All final-turn tools execute again on replay. A change between finish and continue,
-or a non-equivalent final value, selects a different observation continuation even
+or a different final value, selects a different observation continuation even
 when ordinary tool observations match. Feedback resolves a completed tool endpoint
 by this same replay, then appends a user edge and continues. Conversation
 `is_complete()` recognises these endpoints; `get_final_output_asset()` returns the
@@ -153,7 +152,7 @@ reject actual callable/subagent name collisions even if specs match.
 
 `agent_resolver` receives `AgentQuery(initial_messages, tools, subagents)` and returns a
 chosen `AgentDescriptor` or None (Rust wraps this in Result). Queries have no parent,
-invocation, environment, grouping-mode or function identity. The core verifies
+invocation or environment identity. The core verifies
 full structural equality; an incompatible hit is an error, not a silent miss.
 Changed parent initial messages can therefore reuse independently selected children.
 The resolver selects metadata; the shared RecordStore must resolve every selected
@@ -186,17 +185,13 @@ calls and tool-call IDs—must match, along with ordered specs and nested subage
 specs/allowlists/depth. Reordering, adding, removing, or changing an initial
 message is a structural change. Empty initialization is rejected on construction,
 restoration, and child entry. Pure tool implementations can change: equal
-observations reuse; different observations branch. Provider/adapter settings and grouping semantics are external
-policy. Callers choose compatible snapshots and isolate external caches as needed.
+observations reuse; different observations branch. Provider/adapter settings are
+external policy. Callers choose compatible snapshots and isolate external caches
+as needed.
 
-Default grouping is identity. The **current** comparison function is applied to
-both fresh raw tuples and historical representatives. Default/custom identity
-works in both directions. A stricter function can miss even if the output exists
-in past evidence: matching uses the representative, not any historical sample.
-A coarser function chooses the **first matching edge in stored order**. It does not
-merge or rewrite edges. Replay preserves representative conversation context and
-appends full exact new evidence. Neither hashes, debug strings, callback identity
-nor default/custom mode replace equality verification.
+Grouping and replay compare complete, ordered tool-result tuples by value equality.
+Replay preserves recorded conversation context and appends exact per-environment
+evidence. Neither hashes nor debug strings replace equality verification.
 
 Python message contents, schemas and tool arguments are borrowed immutable values,
 including their reachable contents and aliases. Tool arguments need not be
@@ -204,8 +199,8 @@ mappings: a caller-defined structured input can include a real null value. The
 caller interprets and validates it against the advertised tool contract; the core
 does not impose an object-only schema. Rust Clone must preserve immutable value
 semantics; shared interior mutability must not change recorded facts.
-The caller owns copying/codecs for provider objects. Key functions must accept
-historical outputs, be deterministic, and use stable equality/hashing.
+The caller owns copying/codecs for provider objects. Payloads must have stable
+value equality.
 
 ### Python snapshot dump
 
@@ -239,8 +234,8 @@ are not mutated; cache warming is allowed. Missing/corrupt-record or payload-pic
 errors surface rather than producing a partial/lossy bundle.
 
 **Only load trusted pickle data.** Generic payloads, arguments and schemas must be
-pickleable; their own nesting/codec limits still apply. Executable subagent factories,
-resolvers and comparison functions must be reattached as needed. This is history
+pickleable; their own nesting/codec limits still apply. Executable subagent factories
+and resolvers must be reattached as needed. This is history
 persistence, not callback persistence or crash recovery. Caller code owns file I/O
 and atomic publication. See the [Python example](../python/examples/snapshot_pickle.py).
 Rust retains caller-owned descriptor/record Serde transport; no direct snapshot
@@ -416,10 +411,11 @@ terminal response and cannot authorize a user continuation.
 
 Partial tuples and pending queues are not persisted. Replay restarts tools; this
 is completed/validated-history reuse, **not crash recovery**. Python's fallback is
-a string sentinel; Rust requires a caller-supplied exhaustion function. Rust Agent
-replay requires P: PartialEq; the one-shot custom driver still accepts opaque Clone
-payloads without equality. See [Python](../python/README.md) and [Rust](../rust/README.md)
-for exact signatures and executable examples.
+a string sentinel; Rust requires a caller-supplied exhaustion function. Rust
+execution requires `P: Clone + Eq + Hash + Debug + 'static`. Python supports
+hashable and unhashable payloads with stable value equality. See
+[Python](../python/README.md) and [Rust](../rust/README.md) for exact signatures
+and executable examples.
 
 No UI, DAG scheduling, feedback routing, environment remapping, single-flight,
 automatic history merging or designated result-tool publication is implemented.

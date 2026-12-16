@@ -143,9 +143,9 @@ outside the core.
 3. **Contain unavoidable variation.** A specialist may split on full documents
    while returning the same finding to its parent. This costs child work: measure
    total tokens and tool executions, not just the parent's branch count.
-4. **Keep the evidence.** Full tool outputs remain recorded. Canonical formatting
-   is not permission to discard meaningful differences. Custom `comparison_key` is an
-   explicit, potentially lossy policy—not semantic equivalence established by the core.
+4. **Keep the evidence.** Full tool outputs remain recorded. A specialist can
+   return a structured finding while retaining supporting evidence in its child
+   history. Preserve uncertainty and meaningful distinctions in that finding.
 5. **Evaluate the investigation.** Matching observations justify replay of that
    recorded path; they do not prove that the agent asked every necessary question.
    Use fixtures, coverage requirements, and feedback to improve it.

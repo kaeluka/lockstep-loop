@@ -147,7 +147,7 @@ def test_bytes_payloads_group_by_value():
     assert sorted(c.env_ids for c in result.classes) == [("a", "b"), ("c",)]
 
 
-def test_custom_comparison_key_groups_unequal_values():
+def test_whitespace_differences_split_observations():
     data = {"a": "result v1\n", "b": "result v1"}  # differ by whitespace only
 
     def make_tools(env: str) -> list[FakeTool]:
@@ -167,10 +167,9 @@ def test_custom_comparison_key_groups_unequal_values():
         env_ids=["a", "b"],
         tools=make_tools,
         complete_llm=llm,
-        comparison_key=lambda s: s.strip(),
     )
 
-    assert [c.env_ids for c in result.classes] == [("a", "b")]
+    assert [c.env_ids for c in result.classes] == [("a",), ("b",)]
     assert result.results == {"a": "fin", "b": "fin"}
 
 
@@ -358,16 +357,15 @@ def test_generator_adapter_protocol():
     assert result.results == {"a": "done"}
 
 
-def test_generator_adapter_forwards_comparison_key_without_rewriting_payloads():
+def test_generator_adapter_groups_equal_outputs_without_rewriting_payloads():
     gen = run_batch(
         initial_messages=(MessageEnvelope(role="user", content="inspect"),),
         env_ids=["a", "b"],
         tool_specs=[ToolSpec("read", "", {})],
-        comparison_key=lambda output: (output.strip(),),
     )
     request = next(gen)
     tool = gen.send(LlmCompletion(request.request_id, "look", (ToolCall("r", "read", {}),)))
-    request = gen.send(ToolCompletion(tool.request_id, (("b", "same\n"), ("a", "same "))))
+    request = gen.send(ToolCompletion(tool.request_id, (("b", "same "), ("a", "same "))))
     assert request.env_ids == ("a", "b")
     assert request.messages[-1].content == "same "
     with pytest.raises(StopIteration) as exc_info:

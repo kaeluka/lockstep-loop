@@ -7,7 +7,7 @@ conversation structure, refinement, and transparent reuse.
 ## Responsibility boundaries
 
 The caller defines messages, stable environments, tool implementations and
-specifications, and equivalence policy. It executes model and tool requests,
+specifications. It executes model and tool requests,
 adapts provider protocols, chooses compatible history for external policy changes,
 and decides which conversation-derived values are assets.
 
@@ -17,10 +17,9 @@ results, and maintains an immutable history trie. It reuses recorded model
 responses, re-executes their tools through the caller, and requests fresh model
 work only where the selected continuation lacks a response.
 
-The library preserves exact evidence and provenance. Equivalence governs sharing,
-not permission to discard evidence. The caller decides which sharing is
-appropriate; library-maintained environment hygiene remains an explicit open
-design issue below, not an implemented isolation guarantee.
+The library preserves exact evidence and provenance. Equal tool results share
+reasoning; the caller decides which environments and histories may share work.
+Environment attribution is not a cross-environment isolation guarantee.
 
 Storage is shared responsibility: the library owns the history's structure and
 semantics—immutable records, references, snapshots, and traversal. The caller owns
@@ -70,12 +69,12 @@ an investigation.
 - Every tool call is executed against every environment in the group.
 - After all calls in a turn complete, each environment has an ordered tuple of
   outputs. Tuple order follows tool-call order, not completion order.
-- Environments with equivalent tuples stay together; differing tuples split the
+- Environments with equal tuples stay together; differing tuples split the
   group.
 - Groups never merge during an investigation, even if their final answers agree.
 
-**Operation:** refine a group into one or more groups according to tool result
-equivalence.
+**Operation:** refine a group into one or more groups by equality of turn tool
+results.
 
 ### Turn tool results
 
@@ -84,85 +83,34 @@ environment for one assistant turn.
 
 - Outputs follow tool-call order, regardless of completion order.
 - Partial results are not yet turn tool results.
-- Exact outputs are preserved, even when grouping considers different tuples
-  equivalent.
+- Exact outputs are preserved with their environment attribution.
 
 **Operation:** assemble turn tool results once every tool call in the turn has
 returned an output for that environment.
 
-### Tool result equivalence
+### Shared turn tool results
 
-Tool result equivalence is the caller-defined policy deciding which turn tool
-results may share subsequent reasoning.
+A refinement group shares a continuation when its complete, ordered tool-result
+tuples are equal. Replay compares fresh tuples with the stored tuple for each
+continuation. Hashes may accelerate comparison but never replace equality checks.
 
-- Defaults to exact output equality.
-- Compares corresponding outputs in tool-call order.
-- Applies to both fresh outputs and historical representatives during replay.
-- Never discards exact outputs from the recorded per-environment evidence.
-- Matching uses historical representatives, not any matching sample in old
-  evidence. A stricter policy can therefore miss an existing path.
-- If a coarser policy matches several continuations, the first in stored order
-  wins; existing continuations and their representative context are preserved.
-- Hashes may accelerate comparison but never replace equality verification.
-  Neither callback identity nor default/custom mode defines compatibility.
+The shared conversation uses one environment's complete tuple as its representative.
+The current implementation selects the first environment in a new group; replay
+retains the recorded tuple. Each environment's actual results remain recorded as
+evidence, without requiring separate physical storage.
 
-**Operation:** determine whether two turn tool results are equivalent.
-
-#### Representative turn tool results and substitution
-
-Representative turn tool results are the complete tuple used in the shared
-model-visible conversation when a refinement group's actual results are equivalent.
-For a new continuation, select one environment's complete tuple, not a mixture of
-outputs from different environments. The current implementation selects the first
-environment in the group. Replay retains the historical representative.
-
-**Operation:** select representative turn tool results when creating a
-continuation; retain them when replaying it. Preserve each environment's actual
-results as distinct evidence, without requiring separate physical storage.
-
-Representative substitution is an intentional part of equivalence-based sharing,
-not a bug or oversight. If one environment returns audio saying "yes" and another
-returns audio saying "yeah", a policy may treat them as equivalent. The shared
-continuation receives only one recording. For the other environment, the model
-reasons from an output that its tool did not actually return. The representative
-is actual recorded content, not synthesized content or a uniquely correct
-canonical answer.
-
-Equivalence expresses the caller's decision that outputs are interchangeable for
-subsequent reasoning. It determines which distinctions—such as exact wording,
-tone, or speaker identity—the shared conversation preserves. Preserving exact
-per-environment evidence makes that choice inspectable; it does not change the
-content used for shared reasoning. With default value equality, representatives
-and grouped outputs are equal under that equality.
-
-Overequating can cross intended sharing boundaries. For example, in a deployment
-serving different users, an overly broad policy could lead to conversations using
-messages originating from different users. Content equivalence alone does not
-establish that sharing across those users is appropriate; the caller owns that
-policy and the selection of compatible history.
-
-**Open design question (not a decided API):** should equivalence be indexed by an
-environment key, so sharing can be scoped by caller-defined context? This remains
-to be explored; environment handles would still not be exposed to the model.
-
-**TODO: environment hygiene under equivalence.** Equivalent tool outputs should
-be retained in the trie for every environment, with the library maintaining
-correct environment attribution and appropriate separation of conversation
-content. Exact per-environment output storage already exists; it does not by
-itself provide this hygiene, because shared model-visible conversations use
-representatives that can originate in another environment. Define how reuse,
-conversation construction, and inspection maintain these boundaries, including
-how reused model responses may depend on another environment's outputs. Do not
-treat this TODO as an implemented isolation guarantee.
+Tools and subagents can expose structured findings to their callers. A child's
+investigation may split on differing evidence while returning equal findings that
+keep its parent grouped. Semantic abstraction belongs in those tools and
+subagents; the library compares their returned values.
 
 ### Message
 
 A message is an opaque, immutable, caller-defined value.
 
 - The library stores and passes messages without interpreting their contents.
-- The only content-dependent operation is comparison: caller-supplied equivalence,
-  falling back to value equality. The library delegates comparison rather than
-  inspecting message contents itself.
+- The only content-dependent operation is value equality. The library compares
+  values without interpreting their contents.
 - No textual format, modality, or internal structure is assumed. A message may
   contain text, images, audio, video, or structured multimodal content.
 - Opacity to the library is a domain guarantee, not merely an implementation detail.
@@ -206,13 +154,12 @@ independent storage.
 - Uses one immutable record model for execution history, inspection, and
   persistence. Extending a trie never mutates captured roots or records.
 - Preserves full model messages, tool calls/arguments, and outputs in extensible
-  records, not just hashes or grouping keys.
+  records, not just hashes.
 - References identify exact records; hash/debug-string collisions must not
   conflate records or invalidate older snapshots.
-- Actual tool outputs retain their environment attribution, but the shared
-  conversation and its reasoning can use representatives from other environments.
-  "Per-environment evidence" does not imply environment-isolated conversations;
-  see the environment-hygiene TODO under tool result equivalence.
+- Actual tool outputs retain their environment attribution. Equal observations
+  can share conversations across environments; per-environment evidence does not
+  imply environment-isolated conversations.
 
 **User-facing operation:** inspect recorded conversations and evidence. Users
 submit environments for investigation; replay and history extension are internal

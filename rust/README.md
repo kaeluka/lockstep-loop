@@ -7,8 +7,8 @@ requests. [Visual guide](../docs/concepts.md) · [Use cases](../docs/use-cases.m
 
 ## Agent entry point
 
-`Agent<P, K = P>` is a mutable head plus caller-owned runtime dependencies.
-`AgentSnapshot<P>` is the immutable persistence/inspection value; `AgentRun<P, K>`
+`Agent<P>` is a mutable head plus caller-owned runtime dependencies.
+`AgentSnapshot<P>` is the immutable persistence/inspection value; `AgentRun<P>`
 is mutable request/completion state. Recording is unconditional, including children.
 
 ```rust
@@ -144,23 +144,18 @@ caller-defined multimodal values. Helpers are `MessageEnvelope::system`, `user`,
 `assistant`, and `tool`. Empty initial sequences are rejected, including child
 factory results. Snapshots and child queries retain the entire initial sequence.
 
-`Agent::new` and `from_snapshot` use identity keys and require
-`P: Clone + Eq + Hash + Debug + 'static`. Custom grouping uses
-`Agent::with_comparison_key(config, key)` or
-`Agent::from_snapshot_by(snapshot, runtime, key)` with
-`P: Clone + PartialEq + 'static`, `K: Eq + Hash + Debug + 'static`.
-Closures are `Send + Sync + 'static`. Payloads themselves need not be Send/Sync
+`Agent::new` and `from_snapshot` require
+`P: Clone + Eq + Hash + Debug + 'static`. Payloads themselves need not be Send/Sync
 unless the caller moves the handle across threads.
 
-The current key function compares **both** new outputs and stored representatives.
-No function-identity/default-vs-custom gate exists. Raw payloads remain intact;
-stricter keys can branch despite matching old evidence, and coarser keys select the
-first matching stored edge without merging. Historical representatives remain
-model context; full new evidence is appended separately.
+Grouping and replay compare complete, ordered tool-result tuples by value equality.
+Equal tuples share a continuation; differing tuples branch. Full per-environment
+evidence remains recorded. Tools and subagents can return structured findings,
+keeping semantic abstraction in the application rather than in the core.
 
 Structural checks cover every initial envelope's role, content and call metadata
 in sequence order, ordered specs, nested allowlists/depth, and actual child
-initial-message/spec factory outputs. Provider/adapter and grouping-policy isolation
+initial-message/spec factory outputs. Provider/adapter policy and cache isolation
 remain caller-owned, without manual version keys. Payload Clone must have immutable
 value semantics; interior-mutable aliases must never change submitted facts.
 
@@ -192,9 +187,9 @@ requests correctable. Existing `Completion::Tool` always continues normally.
 History records real per-call observations followed by an explicit
 `HistoryNode.tool_finish` endpoint, not a synthetic assistant message. Both finish
 versus continue and the terminal payload participate in replay/refinement using
-the current comparison function. Every tool still re-executes, including every
-call in a final batch. `EnvObservation.tool_finish` retains exact per-environment
-values; run results return those actual values even under coarse equivalence.
+value equality. Every tool still re-executes, including every call in a final batch.
+`EnvObservation.tool_finish` retains exact per-environment values; run results
+return those actual values.
 `Conversation::get_final_output_asset()` returns the latest completed model answer
 or tool-finish representative, including one preceding an open follow-up.
 `get_last_answer_asset()` remains specific to real model answers.
@@ -202,9 +197,9 @@ or tool-finish representative, including one preceding an open follow-up.
 Feedback resolves these endpoints just like model-answer endpoints. It replays
 the complete tool turn, appends the user message, and resumes reasoning; it does
 not require an extra assistant turn to manufacture completion. Changed evidence,
-finish disposition, or a non-equivalent finish value cannot resolve stale feedback.
-Old Rust records lacking `tool_finish` remain readable. This feature is currently
-Rust-only; Python has not yet implemented explicit tool-turn completion.
+finish disposition, or a different finish value cannot resolve stale feedback.
+This feature is currently Rust-only; Python has not yet implemented explicit
+tool-turn completion.
 
 ### Feedback, budgets and failures
 
@@ -243,7 +238,7 @@ broader transactional callback-exception rollback.
 and tool specs. `SubagentTool::new` takes a factory returning
 `Vec<MessageEnvelope<P>>`; `try_new` accepts a fallible factory returning
 `Result<Vec<MessageEnvelope<P>>, LoopError>`. Nested allowlists/depth caps are enforced. A resolver receives a child
-`AgentQuery` (no parent/environment/grouping identity) and returns
+`AgentQuery` (no parent/environment identity) and returns
 `Result<Option<AgentDescriptor<P>>, LoopError>`. The shared store must resolve the
 selected records. Recorded parent invocations pin their revision; only new
 invocations consult the cache. Divergent child paths need not split parents if
@@ -284,9 +279,9 @@ payload equality. Initial assistant context does not consume the turn budget or
 make a budget-limited execution a completed answer: the last-answer accessor may
 expose an initial answer while the current history position remains open. Only
 an accepted terminal response at that position permits a user continuation.
-Conversation evidence retains each environment's actual outputs,
-while shared model-visible content uses historical representatives. Custom
-equivalence does not provide cross-environment isolation.
+Conversation evidence retains each environment's actual outputs. Equal
+observations can share conversation content across environments; attribution does
+not establish cross-environment isolation.
 
 There is one persistent history trie, including every non-splitting tool-result
 checkpoint. `BatchResult` contains its snapshot plus flat run-local `classes`,
@@ -303,9 +298,8 @@ for example in product_screening history_replay feedback specialized_subagents a
 done
 ```
 
-The one-shot `run_to_completion`/`run_to_completion_by` local-tool drivers always
-record and return snapshots. The custom one-shot driver can still record opaque
-`P: Clone` values without PartialEq because it does not restore prior roots.
+The one-shot `run_to_completion` local-tool driver always records and returns a
+snapshot. Like Agent, it requires `P: Clone + Eq + Hash + Debug + 'static`.
 Use Agent for repeated investigations, replay, feedback and resolver-driven work.
 The doc-hidden `BatchLoop`/`LoopConfig` remain execution-engine interfaces for
 regression testing, not a second recommended entry point.

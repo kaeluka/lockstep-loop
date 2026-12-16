@@ -214,7 +214,7 @@ def test_invalid_nested_completion_preserves_routes_and_snapshot():
     final = loop.next_request()
     before_final = loop.snapshot
     with pytest.raises(TypeError):
-        loop.complete(LlmCompletion(final.request_id, []))
+        loop.complete(ToolCompletion(final.request_id, (("a", []), ("b", []))))
     assert loop.outstanding_llm == 1
     assert loop.snapshot.descriptor == before_final.descriptor
     loop.complete(LlmCompletion(final.request_id, "same"))

@@ -144,17 +144,16 @@ def test_feedback_moves_the_leaf_but_preserves_old_assets_and_publication():
     assert replay.done and replay.result().results == {"C": "no issues"}
 
 
-def test_asset_views_keep_lossy_evidence_and_real_null_values():
+def test_asset_views_keep_per_environment_evidence_and_real_null_values():
     loop = BatchLoop(
         initial_messages=(MessageEnvelope(role="user", content=b"inspect"),),
         env_ids=["A", "B"],
         tool_specs=[READ],
-        comparison_key=bytes.strip,
     )
     r = loop.next_request()
     loop.complete(LlmCompletion(r.request_id, b"read", (ToolCall("r", "read", {}),)))
     r = loop.next_request()
-    loop.complete(ToolCompletion(r.request_id, (("A", b"bytes "), ("B", b"bytes"))))
+    loop.complete(ToolCompletion(r.request_id, (("A", b"bytes "), ("B", b"bytes "))))
     r = loop.next_request()
     loop.complete(LlmCompletion(r.request_id, None))
     asset = next(loop.snapshot.conversations())
@@ -163,7 +162,7 @@ def test_asset_views_keep_lossy_evidence_and_real_null_values():
     assert asset.messages[-2].content == b"bytes "
     assert [e.outputs[0].tool_output for e in asset.observations[0].evidence] == [
         b"bytes ",
-        b"bytes",
+        b"bytes ",
     ]
     assert asset.env_ids == ("A", "B")
 

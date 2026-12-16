@@ -70,7 +70,7 @@ class SubagentContract:
 class AgentQuery(Generic[P]):
     """Child structural configuration, independent of parent/invocation identity.
 
-    External provider/grouping policy isolation is caller-owned.
+    External provider policy isolation is caller-owned.
     """
 
     initial_messages: tuple[MessageEnvelope[P], ...]

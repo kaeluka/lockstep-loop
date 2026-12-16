@@ -843,12 +843,6 @@ fn registration_legacy_advertisements_and_all_serial_driver_entries() {
     assert_eq!(result.results["e"], "imports:done|metrics:done");
     assert_eq!(result.snapshot().root().subagents.len(), 2);
     assert_eq!(result.child_updates.len(), 2);
-    assert!(result.child_updates.iter().all(|u| {
-        serde_json::to_value(&u.snapshot.descriptor)
-            .unwrap()
-            .get("custom_grouping")
-            .is_none()
-    }));
     let runtime_sub = imports.clone();
     assert!(matches!(
         run_to_completion(

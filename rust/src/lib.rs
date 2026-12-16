@@ -1,8 +1,8 @@
 //! Provider-agnostic lockstep agent orchestration.
 //!
-//! An [`Agent`] starts an [`AgentRun`] for an equivalence class of
-//! environments. Tool calls fan out over every environment in the class; the
-//! class splits only when tool results differ. The caller owns all LLM and
+//! An [`Agent`] starts an [`AgentRun`] for a refinement group of
+//! environments. Tool calls fan out over every environment in the group; the
+//! group splits only when tool results differ. The caller owns all LLM and
 //! tool execution and may complete requests in any order.
 //!
 //! An immutable [`AgentSnapshot`] contains ordered initial messages, structural
@@ -43,9 +43,7 @@ pub type Metadata = Arc<serde_json::Map<String, Value>>;
 type BudgetFallback<P> = dyn Fn(usize) -> P + Send + Sync;
 type InitialMessagesBuilder<P> =
     dyn Fn(&Value) -> Result<Vec<MessageEnvelope<P>>, LoopError> + Send + Sync;
-type InitialMessagesEq<P> = fn(&[MessageEnvelope<P>], &[MessageEnvelope<P>]) -> bool;
 type SubToolSpecFactory = dyn Fn(&str) -> Result<Vec<ToolSpec>, LoopError> + Send + Sync;
-type ComparisonKeyFunction<P, K> = dyn Fn(&P) -> K + Send + Sync;
 type ToolFunction<P> = dyn Fn(&Value) -> P + Send + Sync;
 
 /// Provider-neutral tool description.
@@ -148,7 +146,7 @@ pub struct RequestStats {
     pub seq: u64,
 }
 
-/// One shared LLM completion requested for a whole equivalence class.
+/// One shared LLM completion requested for a whole refinement group.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LlmRequest<P> {
     pub request_id: String,
@@ -411,7 +409,6 @@ impl<P> Debug for SubagentTool<P> {
     }
 }
 
-/// Configuration shared by default and custom-grouping constructors.
 /// Internal engine configuration. Prefer [`AgentConfig`] and [`Agent::start`].
 #[doc(hidden)]
 #[derive(Clone, Debug)]
@@ -428,7 +425,6 @@ pub struct LoopConfig<P> {
     pub budget: Option<Budget<P>>,
     /// Optional prior snapshot for replay.
     pub snapshot: Option<AgentSnapshot<P>>,
-    initial_messages_eq: Option<InitialMessagesEq<P>>,
     /// Some(payload) is one intervention; even Some(None) for an optional payload.
     pub feedback: Option<P>,
 }
@@ -450,18 +446,13 @@ impl<P> LoopConfig<P> {
             record_store: None,
             budget: None,
             snapshot: None,
-            initial_messages_eq: None,
             feedback: None,
         }
     }
 
     /// Replay and record a snapshot under compatible structural configuration.
-    pub fn with_snapshot(mut self, previous: AgentSnapshot<P>) -> Self
-    where
-        P: PartialEq,
-    {
+    pub fn with_snapshot(mut self, previous: AgentSnapshot<P>) -> Self {
         self.snapshot = Some(previous);
-        self.initial_messages_eq = Some(PartialEq::eq);
         self
     }
 
@@ -496,10 +487,7 @@ impl<P> LoopConfig<P> {
         + Send
         + Sync
         + 'static,
-    ) -> Self
-    where
-        P: PartialEq,
-    {
+    ) -> Self {
         self.agent_resolver = Some(AgentResolver::new(resolver));
         self
     }
@@ -629,17 +617,17 @@ struct FinalBranch<P> {
     tool_values: BTreeMap<String, P>,
 }
 
-struct ChildLink<P, K> {
-    child: Box<BatchLoop<P, K>>,
+struct ChildLink<P> {
+    child: Box<BatchLoop<P>>,
     branch_id: String,
     call: ToolCall,
     base: Option<AgentDescriptor<P>>,
     prior_runs: Vec<Arc<ChildAgentRun<P>>>,
 }
 
-struct PreparedChildren<P, K> {
+struct PreparedChildren<P> {
     next_child: u64,
-    children: IndexMap<String, (String, ChildLink<P, K>)>,
+    children: IndexMap<String, (String, ChildLink<P>)>,
 }
 
 struct Registration<P> {
@@ -702,13 +690,12 @@ struct ChildRoute {
 /// the loop behind their preferred `Mutex` without paying for synchronization
 /// they do not need.
 #[doc(hidden)]
-pub struct BatchLoop<P, K = P> {
+pub struct BatchLoop<P> {
     specs: Vec<ToolSpec>,
     subagents: IndexMap<String, SubagentTool<P>>,
     metadata: Metadata,
     agent_resolver: Option<AgentResolver<P>>,
     unavailable_subagents: HashSet<String>,
-    comparison_key: Arc<ComparisonKeyFunction<P, K>>,
     budget: Option<Budget<P>>,
     id_prefix: String,
 
@@ -721,61 +708,26 @@ pub struct BatchLoop<P, K = P> {
     resolve_only: bool,
     resolution_base: Option<AgentSnapshot<P>>,
     error: Option<LoopError>,
-    initial_messages_eq: Option<InitialMessagesEq<P>>,
     finals: Vec<FinalBranch<P>>,
     child_updates: Vec<ChildAgentUpdate<P>>,
     ready_llm: VecDeque<LlmRequest<P>>,
     ready_tool: VecDeque<ToolRequest>,
     outstanding: HashMap<String, Request<P>>,
-    children: IndexMap<String, ChildLink<P, K>>,
+    children: IndexMap<String, ChildLink<P>>,
     child_routes: HashMap<String, ChildRoute>,
 }
 
-impl<P> BatchLoop<P, P>
+impl<P> BatchLoop<P>
 where
     P: Clone + Eq + Hash + Debug + 'static,
 {
     /// Construct a loop that groups tool results by value equality.
     pub fn new(config: LoopConfig<P>) -> Result<Self, LoopError> {
-        Self::build(
-            config,
-            Arc::new(Clone::clone),
-            String::new(),
-            false,
-            HashSet::new(),
-        )
-    }
-}
-
-impl<P, K> BatchLoop<P, K>
-where
-    P: Clone + 'static,
-    K: Eq + Hash + Debug + 'static,
-{
-    /// Construct a loop with a caller-provided comparison key for each raw tool output.
-    ///
-    /// The function is applied both to new outputs for partition grouping and to
-    /// stored representative outputs for replay matching. Equal keys may deliberately
-    /// group unequal payloads. Keys never replace model-visible payloads: replay uses
-    /// the historical representative and recording retains all raw evidence.
-    /// Closure identity is never compared; [`BatchLoop::new`] defaults to identity
-    /// (exact value equality).
-    pub fn with_comparison_key(
-        config: LoopConfig<P>,
-        comparison_key: impl Fn(&P) -> K + Send + Sync + 'static,
-    ) -> Result<Self, LoopError> {
-        Self::build(
-            config,
-            Arc::new(comparison_key),
-            String::new(),
-            false,
-            HashSet::new(),
-        )
+        Self::build(config, String::new(), false, HashSet::new())
     }
 
     fn build(
         config: LoopConfig<P>,
-        comparison_key: Arc<ComparisonKeyFunction<P, K>>,
         id_prefix: String,
         resolve_only: bool,
         mut unavailable_subagents: HashSet<String>,
@@ -804,23 +756,12 @@ where
             return Err(LoopError::InvalidFeedback);
         }
         let resolve_only = resolve_only || config.feedback.is_some();
-        let initial_messages_eq = config.initial_messages_eq.or_else(|| {
-            config
-                .agent_resolver
-                .as_ref()
-                .map(|r| r.initial_messages_eq)
-        });
         let recorded = if let Some(previous) = config.snapshot {
             if config
                 .record_store
                 .as_ref()
                 .is_some_and(|s| !s.same_store(&previous.store))
-                || !initial_messages_eq.is_some_and(|eq| {
-                    eq(
-                        &previous.descriptor.initial_messages,
-                        &config.initial_messages,
-                    )
-                })
+                || previous.descriptor.initial_messages != config.initial_messages
                 || previous.descriptor.tools != registry.specs
                 || previous.descriptor.subagents != registry.contracts
             {
@@ -857,7 +798,6 @@ where
             subagents: registry.subagents,
             agent_resolver: config.agent_resolver,
             unavailable_subagents,
-            comparison_key,
             budget: config.budget,
             id_prefix,
             seq: 0,
@@ -869,7 +809,6 @@ where
             feedback: config.feedback,
             resolve_only,
             error: None,
-            initial_messages_eq,
             finals: Vec::new(),
             child_updates: Vec::new(),
             ready_llm: VecDeque::new(),
@@ -1482,7 +1421,7 @@ where
         &self,
         branch: &Branch<P>,
         message: &MessageEnvelope<P>,
-    ) -> Result<PreparedChildren<P, K>, LoopError> {
+    ) -> Result<PreparedChildren<P>, LoopError> {
         let mut children = IndexMap::new();
         let mut next_child = self.next_child;
         for call in &message.tool_calls {
@@ -1522,7 +1461,7 @@ where
         &mut self,
         mut branch: Branch<P>,
         message: MessageEnvelope<P>,
-        mut prepared: PreparedChildren<P, K>,
+        mut prepared: PreparedChildren<P>,
     ) -> Option<Branch<P>> {
         self.branches.remove(&branch.branch_id);
         let snapshot = &mut self.recorded;
@@ -1574,7 +1513,7 @@ where
         branch: &Branch<P>,
         call: ToolCall,
         child_key: &str,
-    ) -> Result<ChildLink<P, K>, LoopError> {
+    ) -> Result<ChildLink<P>, LoopError> {
         let subagent = &self.subagents[&call.name];
         let declared = subagent
             .subagents
@@ -1652,14 +1591,12 @@ where
             record_store: Some(self.recorded.store.clone()),
             budget: self.budget.clone(),
             snapshot: previous,
-            initial_messages_eq: self.initial_messages_eq,
             feedback: None,
         };
         // The locally reserved key uses only internal invocation counters, not
         // opaque provider IDs, and is published only after all children prepare.
         let child = Self::build(
             config,
-            Arc::clone(&self.comparison_key),
             format!("{}{child_key}", self.id_prefix),
             self.resolve_only,
             unavailable,
@@ -1674,9 +1611,9 @@ where
     }
 
     fn advance_turn(&mut self, mut branch: Branch<P>) {
-        let mut groups: IndexMap<(Vec<K>, Option<K>), Vec<String>> = IndexMap::new();
+        let mut groups: IndexMap<(Vec<P>, Option<P>), Vec<String>> = IndexMap::new();
         for env in &branch.env_ids {
-            let key = branch
+            let outputs = branch
                 .turn_calls
                 .iter()
                 .map(|call| {
@@ -1685,21 +1622,18 @@ where
                         .get(&call.id)
                         .and_then(|results| results.get(env))
                         .expect("every call must have one result per env");
-                    (self.comparison_key)(result)
+                    result.clone()
                 })
                 .collect::<Vec<_>>();
-            let finish_key = branch
-                .finished
-                .get(env)
-                .map(|value| (self.comparison_key)(value));
+            let finish = branch.finished.get(env).cloned();
             groups
-                .entry((key, finish_key))
+                .entry((outputs, finish))
                 .or_default()
                 .push(env.clone());
         }
 
         let split = groups.len() > 1;
-        for ((key, finish_key), env_ids) in groups {
+        for ((outputs, finish), env_ids) in groups {
             let mut messages = branch.messages.clone();
             let mut history_path = branch.history_path.clone();
             let snapshot = &mut self.recorded;
@@ -1722,23 +1656,18 @@ where
                         .map(|value| ToolFinish { value }),
                 })
                 .collect();
-            // Today's function compares both sides. First existing match wins
-            // if a coarser function now equates multiple historical edges.
             let matched = node.observations.iter().position(|edge| {
-                let old_key: Vec<K> = edge
+                if !edge
                     .representative
                     .iter()
-                    .map(|o| (self.comparison_key)(&o.tool_output))
-                    .collect();
-                if old_key != key {
+                    .map(|output| &output.tool_output)
+                    .eq(outputs.iter())
+                {
                     return false;
                 }
                 let endpoint = snapshot.store.load(&edge.continuation);
-                let old_finish = endpoint
-                    .tool_finish
-                    .as_ref()
-                    .map(|finish| (self.comparison_key)(&finish.value));
-                old_finish == finish_key
+                let old_finish = endpoint.tool_finish.as_ref().map(|finish| &finish.value);
+                old_finish == finish.as_ref()
             });
             if self.resolve_only && matched.is_none() {
                 self.fail(LoopError::FeedbackResolutionMiss);
@@ -1880,65 +1809,13 @@ pub fn run_to_completion<P, TF, LF>(
     initial_messages: Vec<MessageEnvelope<P>>,
     env_ids: Vec<String>,
     tools: TF,
-    complete_llm: LF,
+    mut complete_llm: LF,
     budget: Option<Budget<P>>,
 ) -> Result<BatchResult<P>, LoopError>
 where
     P: Clone + Eq + Hash + Debug + 'static,
     TF: Fn(&str) -> Vec<ToolEntry<P>>,
     LF: FnMut(&LlmRequest<P>) -> LlmCompletion<P>,
-{
-    run_to_completion_inner(
-        initial_messages,
-        env_ids,
-        tools,
-        complete_llm,
-        Clone::clone,
-        budget,
-    )
-}
-
-/// Synchronous convenience driver with a caller-provided comparison key.
-/// See [`Agent::with_comparison_key`] for key and payload semantics.
-pub fn run_to_completion_by<P, K, TF, LF, CK>(
-    initial_messages: Vec<MessageEnvelope<P>>,
-    env_ids: Vec<String>,
-    tools: TF,
-    complete_llm: LF,
-    comparison_key: CK,
-    budget: Option<Budget<P>>,
-) -> Result<BatchResult<P>, LoopError>
-where
-    P: Clone + 'static,
-    K: Eq + Hash + Debug + 'static,
-    TF: Fn(&str) -> Vec<ToolEntry<P>>,
-    LF: FnMut(&LlmRequest<P>) -> LlmCompletion<P>,
-    CK: Fn(&P) -> K + Send + Sync + 'static,
-{
-    run_to_completion_inner(
-        initial_messages,
-        env_ids,
-        tools,
-        complete_llm,
-        comparison_key,
-        budget,
-    )
-}
-
-fn run_to_completion_inner<P, K, TF, LF, CK>(
-    initial_messages: Vec<MessageEnvelope<P>>,
-    env_ids: Vec<String>,
-    tools: TF,
-    mut complete_llm: LF,
-    comparison_key: CK,
-    budget: Option<Budget<P>>,
-) -> Result<BatchResult<P>, LoopError>
-where
-    P: Clone + 'static,
-    K: Eq + Hash + Debug + 'static,
-    TF: Fn(&str) -> Vec<ToolEntry<P>>,
-    LF: FnMut(&LlmRequest<P>) -> LlmCompletion<P>,
-    CK: Fn(&P) -> K + Send + Sync + 'static,
 {
     if env_ids.is_empty() {
         return Err(LoopError::EmptyEnvIds);
@@ -1962,17 +1839,9 @@ where
         specs.push(spec);
     }
 
-    // This one-shot driver also accepts opaque P without PartialEq. It cannot
-    // restore/replay a prior root; use Agent for repeated investigations.
     let mut config = LoopConfig::new(initial_messages, env_ids, specs).with_subagents(subagents);
     config.budget = budget;
-    let mut loop_ = BatchLoop::<P, K>::build(
-        config,
-        Arc::new(comparison_key),
-        String::new(),
-        false,
-        HashSet::new(),
-    )?;
+    let mut loop_ = BatchLoop::new(config)?;
 
     while !loop_.is_done() {
         let request = loop_

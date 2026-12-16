@@ -92,19 +92,15 @@ fn changed_implementation_reuses_equal_outputs_and_branches_on_different_outputs
 }
 
 #[test]
-fn provider_and_custom_grouping_policy_are_caller_owned_not_inferred() {
+fn provider_policy_is_caller_owned_not_inferred() {
     let (old, _) = drive(
-        BatchLoop::with_comparison_key(config(), |s: &String| s.trim().to_owned()).unwrap(),
+        BatchLoop::new(config()).unwrap(),
         |_| "same ".into(),
         answer,
     );
     let (replay, count) = drive(
-        BatchLoop::with_comparison_key(
-            config().with_snapshot(old.snapshot().clone()),
-            |s: &String| s.trim().to_lowercase(),
-        )
-        .unwrap(),
-        |_| "SAME".into(),
+        BatchLoop::new(config().with_snapshot(old.snapshot().clone())).unwrap(),
+        |_| "same ".into(),
         || panic!("external provider change does not invalidate recorded turns"),
     );
     assert_eq!(count, 0);
@@ -115,160 +111,11 @@ fn provider_and_custom_grouping_policy_are_caller_owned_not_inferred() {
         .iter()
         .map(|e| e.outputs[0].tool_output.as_str())
         .collect();
-    assert_eq!(evidence, ["same ", "SAME"]);
-    // Mode and function identity are not checked. Today's function compares raw
-    // outputs to historical representatives; provider policy remains external.
-    let (exact, count) = drive(
-        BatchLoop::new(config().with_snapshot(old.snapshot().clone())).unwrap(),
-        |_| "same ".into(),
-        || panic!("recorded provider answer must be reused"),
-    );
-    assert_eq!(count, 0);
-    assert_eq!(exact.results, old.results);
+    assert_eq!(evidence, ["same ", "same "]);
 }
 
 #[test]
-fn default_and_custom_identity_reuse_each_other() {
-    for initial_custom in [false, true] {
-        let c = config();
-        let initial = if initial_custom {
-            BatchLoop::with_comparison_key(c, Clone::clone)
-        } else {
-            BatchLoop::new(c)
-        }
-        .unwrap();
-        let (old, _) = drive(initial, |_| "same".into(), answer);
-        let agent = old.snapshot();
-        let before = agent.root();
-        let c = config().with_snapshot(agent.clone());
-        let replay = if initial_custom {
-            BatchLoop::new(c)
-        } else {
-            BatchLoop::with_comparison_key(c, Clone::clone)
-        }
-        .unwrap();
-        let (replay, count) = drive(replay, |_| "same".into(), answer);
-        assert_eq!(count, 0);
-        assert_eq!(replay.results, old.results);
-        assert_eq!(agent.root(), before);
-        assert_eq!(before.observations[0].evidence.len(), 1);
-        assert_eq!(replay.snapshot().root().observations[0].evidence.len(), 2);
-        assert!(
-            serde_json::to_value(agent.descriptor.query())
-                .unwrap()
-                .get("custom_grouping")
-                .is_none()
-        );
-    }
-}
-
-#[test]
-fn stricter_keys_match_representatives_not_old_evidence() {
-    let (old, _) = drive(
-        BatchLoop::with_comparison_key(config(), |v: &String| v.trim().to_owned()).unwrap(),
-        |_| "same ".into(),
-        answer,
-    );
-    let (grouped, count) = drive(
-        BatchLoop::with_comparison_key(
-            config().with_snapshot(old.snapshot().clone()),
-            |v: &String| v.trim().to_owned(),
-        )
-        .unwrap(),
-        |_| "same".into(),
-        answer,
-    );
-    assert_eq!(count, 0);
-    let agent = grouped.snapshot();
-    let before = agent.root();
-    for custom in [false, true] {
-        let c = config().with_snapshot(agent.clone());
-        let strict = if custom {
-            BatchLoop::with_comparison_key(c, Clone::clone)
-        } else {
-            BatchLoop::new(c)
-        }
-        .unwrap();
-        // "same" occurs in old evidence, but not in its representative "same ".
-        let (changed, count) = drive(strict, |_| "same".into(), || "strict".into());
-        assert_eq!(count, 1);
-        assert_eq!(changed.results["e"], "strict");
-        assert_eq!(changed.snapshot().root().observations.len(), 2);
-        assert_eq!(
-            changed.snapshot().root().observations[1].representative[0].tool_output,
-            "same"
-        );
-        assert_eq!(agent.root(), before);
-    }
-    assert_eq!(old.snapshot().root().observations.len(), 1);
-    assert_eq!(
-        before.observations[0]
-            .evidence
-            .iter()
-            .map(|e| e.outputs[0].tool_output.as_str())
-            .collect::<Vec<_>>(),
-        ["same ", "same"]
-    );
-    assert_eq!(
-        agent.conversations().next().unwrap().messages()[2].content,
-        "same "
-    );
-}
-
-#[test]
-fn coarser_keys_choose_first_existing_edge_without_merging_history() {
-    let (first, _) = drive(
-        BatchLoop::new(config()).unwrap(),
-        |_| "A".into(),
-        || "first".into(),
-    );
-    let (old, count) = drive(
-        BatchLoop::new(config().with_snapshot(first.snapshot().clone())).unwrap(),
-        |_| "a".into(),
-        || "second".into(),
-    );
-    assert_eq!(count, 1);
-    let agent = old.snapshot();
-    let before = agent.root();
-    let (replay, count) = drive(
-        BatchLoop::with_comparison_key(config().with_snapshot(agent.clone()), |v: &String| {
-            v.trim().to_lowercase()
-        })
-        .unwrap(),
-        |_| "a ".into(),
-        answer,
-    );
-    assert_eq!(count, 0);
-    assert_eq!(replay.results["e"], "first");
-    let root = replay.snapshot().root();
-    assert_eq!(root.observations.len(), 2);
-    assert_eq!(root.observations[1], before.observations[1]);
-    assert_eq!(
-        root.observations[0]
-            .evidence
-            .iter()
-            .map(|e| e.outputs[0].tool_output.as_str())
-            .collect::<Vec<_>>(),
-        ["A", "a "]
-    );
-    assert_eq!(root.observations[0].representative[0].tool_output, "A");
-    assert_eq!(
-        replay.snapshot().conversations().next().unwrap().messages()[2].content,
-        "A"
-    );
-    assert_eq!(agent.root(), before);
-    assert_eq!(first.snapshot().root().observations.len(), 1);
-    let (exact, count) = drive(
-        BatchLoop::new(config().with_snapshot(replay.into_snapshot())).unwrap(),
-        |_| "a".into(),
-        answer,
-    );
-    assert_eq!(count, 0);
-    assert_eq!(exact.results["e"], "second");
-}
-
-#[test]
-fn child_query_and_execution_ignore_default_custom_mode() {
+fn child_query_and_execution_reuse_structural_configuration() {
     let tool = SubagentTool::new(
         ToolSpec::new("child", "", json!({})),
         |_| {
@@ -281,9 +128,9 @@ fn child_query_and_execution_ignore_default_custom_mode() {
     )
     .with_subagents(vec![]);
     let mut selected: Option<AgentDescriptor<String>> = None;
-    let store = RecordStore::new("child-mode");
+    let store = RecordStore::new("child-reuse");
     let queries = Arc::new(Mutex::new(vec![]));
-    for custom in [false, true, false] {
+    for _ in 0..3 {
         let candidate = selected.clone();
         let seen = queries.clone();
         let c = LoopConfig::new(
@@ -297,12 +144,7 @@ fn child_query_and_execution_ignore_default_custom_mode() {
             seen.lock().unwrap().push(q.clone());
             Ok(candidate.as_ref().filter(|d| d.query() == *q).cloned())
         });
-        let mut loop_ = if custom {
-            BatchLoop::with_comparison_key(c, Clone::clone)
-        } else {
-            BatchLoop::new(c)
-        }
-        .unwrap();
+        let mut loop_ = BatchLoop::new(c).unwrap();
         let r = loop_.next_request(RequestKind::Any).unwrap();
         loop_
             .complete(Completion::Llm(LlmCompletion {
