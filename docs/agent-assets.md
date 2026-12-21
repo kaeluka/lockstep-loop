@@ -12,10 +12,16 @@
 | **Investigate environments** | An operation on an agent. Its `AgentRun` handle holds temporary request/completion state and extends a captured root. |
 | **History trie** | Recorded conversations and tool-result evidence, sharing common prefixes. The single persistent history model. |
 | **Conversation** | One ordered exchange along a history path, exposed as a snapshot-anchored view. |
+| **Assistant turn** | One model response containing a message and zero or more ordered tool calls. For a tool-using turn, refinement waits for all its tool results, ordered by call order rather than completion order. |
+| **Replay (recorded-response reuse)** | Reuse recorded model responses along the selected history path, re-executing their tools and matching complete ordered results to select continuations. Tool execution is not cached; fresh model work is requested only where the selected continuation lacks a response. |
 | **MessageEnvelope** | Role and call metadata around an opaque message value. Initial input is a nonempty ordered sequence of envelopes, not one text prompt. |
 | **Asset** | The value the caller cares about, extracted from a conversation—not a conversation wrapper or identity. |
-| **History node** | A shared prefix or historical endpoint; not necessarily a leaf. |
+| **History node** | Immutable record at a conversation prefix or endpoint, holding a recorded assistant response when present and links to continuations; not necessarily a leaf. See the [history record model](history-reference.md#immutable-recorded-history-and-incremental-replay). |
+| **Observation** | A tool-result checkpoint record retaining the representative complete ordered output tuple, exact per-environment evidence, and a reference to the continuation node. Recorded even when results do not split a group. |
+| **Continuation** | An extension of an existing conversation prefix, reached through a tool-result checkpoint or a user follow-up. |
+| **Branch** | Informal name for a continuation path in the history trie, not a separate record type. For a tool-result branch, the complete output tuple labels the branch rather than being the branch itself; an `Observation` links to its continuation. User follow-ups also create continuations. |
 | **Refinement group** | Environments sharing a conversation during one execution. Flat `EnvClass` results describe that execution, not accumulated history. |
+| **Observational equivalence** | Environments are indistinguishable by the observed results at every checkpoint along their shared investigation path. This is scoped to that path, not unasked questions or unexecuted tools. Equal final answers alone do not establish it or merge previously split groups. |
 | **Subagent tool** | Deterministic initial-message/specification factories plus an advertised tool definition, not a persisted child Agent handle. |
 
 An Agent retains experience through sequential starts. Each start captures the
