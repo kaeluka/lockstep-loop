@@ -5,8 +5,10 @@
 //! conversation semantics, group interpreters, or add a persistent REPL.
 mod codec;
 mod host;
+mod typed;
 
-pub use host::{HostFuture, HostLimits};
+pub use host::{HostFuture, HostLimits, TypedHostFuture};
+pub use typed::{HostReference, HostValue};
 
 /// Stable wire-value semantics for capability documentation and cache compatibility.
 /// Tuples become arrays; signed-i64 dictionary keys become collision-checked strings.
@@ -40,12 +42,15 @@ pub struct Limits {
     pub memory_bytes: usize,
     pub source_bytes: usize,
     /// Maximum encoded JSON size for a callback argument/result or final value.
+    /// Typed host values charge 96 bytes per reference leaf; all named inputs
+    /// share one budget. A typed run's reference registry has a separate allowance
+    /// of this size, reserved from shared retained-state capacity while live.
     pub value_bytes: usize,
     /// Counts every suspension, including denied calls and unresolved names.
     pub suspensions: usize,
     pub execution_time: Duration,
     /// Whole invocation deadline, including pool checkout and host round trips.
-    /// `run_with_host` excludes time inside the async host callback, but charges
+    /// Both host entrypoints exclude time inside the async host callback, but charge
     /// all active segments (including checkout, dump, terminate and restore).
     /// Checked between synchronous host callbacks, not inside them.
     pub wall_time: Duration,

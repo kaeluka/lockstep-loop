@@ -10,17 +10,87 @@ use std::{
 
 use monty_pool::{Checkout, PoolError, ReplConfig, ResumeValue, TurnEvent, on_print_sync};
 use monty_types::{
-    DateTimeSource, ExcType, MontyException, MontyObject, OsPolicy, RandomSeed, RandomStart,
-    ResourceLimits, SleepMode,
+    CallArgs, DateTimeSource, ExcType, MontyException, MontyObject, ObjectRef, OsPolicy,
+    RandomSeed, RandomStart, ResourceLimits, SleepMode,
 };
 use serde_json::Value;
 use tokio::{sync::OwnedSemaphorePermit, time::Instant};
 
+use crate::typed::{HostValue, ReferenceRegistry};
 use crate::{CodeModeFactory, Error, codec, is_python_exception, python_name, script_error};
 
 /// An owned callback future. Clone/copy any borrowed function name or host state
 /// into the future. JSON arguments are owned; no borrowed VM objects escape.
 pub type HostFuture = Pin<Box<dyn Future<Output = Result<Value, Error>> + Send + 'static>>;
+
+/// Owned asynchronous result for the opt-in typed host channel.
+pub type TypedHostFuture = Pin<Box<dyn Future<Output = Result<HostValue, Error>> + Send + 'static>>;
+type CallbackFuture<V> = Pin<Box<dyn Future<Output = Result<V, Error>> + Send + 'static>>;
+
+trait HostCodec: Send + Sync {
+    type Value: Clone + PartialEq + Send + Sync;
+    fn inputs(
+        &mut self,
+        inputs: &[(&str, &Self::Value)],
+        max: usize,
+    ) -> Result<Vec<(String, MontyObject)>, Error>;
+    fn encode(&mut self, value: &Self::Value, max: usize) -> Result<MontyObject, Error>;
+    fn decode(&self, value: ObjectRef<'_>, max: usize) -> Result<Self::Value, String>;
+    fn arguments(&self, args: &CallArgs, max: usize) -> Result<Self::Value, String>;
+}
+struct JsonCodec;
+impl HostCodec for JsonCodec {
+    type Value = Value;
+    fn inputs(
+        &mut self,
+        inputs: &[(&str, &Value)],
+        max: usize,
+    ) -> Result<Vec<(String, MontyObject)>, Error> {
+        // Only the JSON entrypoint constructs this codec, with exactly `input`.
+        inputs
+            .iter()
+            .map(|(name, value)| {
+                codec::from_json(value, max)
+                    .map(|value| ((*name).into(), value))
+                    .map_err(Error::InputValue)
+            })
+            .collect()
+    }
+    fn encode(&mut self, value: &Value, max: usize) -> Result<MontyObject, Error> {
+        codec::from_json_classified(value, max).map_err(Error::host_value)
+    }
+    fn decode(&self, value: ObjectRef<'_>, max: usize) -> Result<Value, String> {
+        codec::to_json(value, max)
+    }
+    fn arguments(&self, args: &CallArgs, max: usize) -> Result<Value, String> {
+        codec::arguments(args, max)
+    }
+}
+impl HostCodec for ReferenceRegistry {
+    type Value = HostValue;
+    fn inputs(
+        &mut self,
+        inputs: &[(&str, &HostValue)],
+        max: usize,
+    ) -> Result<Vec<(String, MontyObject)>, Error> {
+        let values = codec::host_inputs(inputs, max).map_err(Error::InputValue)?;
+        for (_, value) in inputs {
+            self.register_bounded(value)?;
+        }
+        Ok(values)
+    }
+    fn encode(&mut self, value: &HostValue, max: usize) -> Result<MontyObject, Error> {
+        let encoded = codec::from_host_classified(value, max).map_err(Error::host_value)?;
+        self.register_bounded(value)?;
+        Ok(encoded)
+    }
+    fn decode(&self, value: ObjectRef<'_>, max: usize) -> Result<HostValue, String> {
+        codec::to_host(value, max, self)
+    }
+    fn arguments(&self, args: &CallArgs, max: usize) -> Result<HostValue, String> {
+        codec::host_arguments(args, max, self)
+    }
+}
 
 /// Shared worker capacity and temporary VM-state policy. The encoded-byte
 /// allowances are not exact heap/OS bounds: callback-owned state and transient
@@ -34,8 +104,9 @@ pub struct HostLimits {
     /// independent limit; raising this value does not raise the transport limit.
     pub snapshot_bytes: usize,
     /// Factory-wide capacity shared across clones. Each suspension reserves its
-    /// dump plus `2 * Limits::value_bytes` for arguments/results. Admission never
-    /// waits, because waiting could deadlock a parent with its nested child.
+    /// dump plus `2 * Limits::value_bytes` for arguments/results. Typed runs also
+    /// reserve one `value_bytes` allowance while their reference registry is live.
+    /// Admission never waits: waiting could deadlock a parent with its nested child.
     pub retained_state_bytes: usize,
 }
 impl Default for HostLimits {
@@ -63,18 +134,18 @@ impl HostLimits {
     }
 }
 
-struct Suspended {
+struct Suspended<V> {
     snapshot: Vec<u8>,
     name: String,
-    args: Value,
+    args: V,
     // Held through the callback, result validation, checkout and restore/resume.
     // Owned RAII also releases on every error, panic or cancellation path.
     _reservation: OwnedSemaphorePermit,
 }
 
-enum Segment {
-    Complete(Value),
-    Call(Suspended),
+enum Segment<V> {
+    Complete(V),
+    Call(Suspended<V>),
 }
 
 impl CodeModeFactory {
@@ -109,28 +180,110 @@ impl CodeModeFactory {
         source: &str,
         input: &Value,
         functions: &[String],
-        mut host: impl FnMut(&str, Value) -> HostFuture + Send,
+        host: impl FnMut(&str, Value) -> HostFuture + Send,
     ) -> Result<Value, Error> {
-        let mut remaining = self.limits.wall_time;
+        self.run_with_channel(
+            source,
+            &[("input", input)],
+            functions,
+            JsonCodec,
+            host,
+            Instant::now(),
+        )
+        .await
+    }
+
+    /// Run with named typed inputs, explicit reference leaves, and typed callbacks.
+    /// No implicit `input` is supplied. Names must be unique ASCII Python
+    /// identifiers beginning with a letter, excluding keywords; inputs and
+    /// functions must not collide. Callback arguments remain kwargs or one dict.
+    ///
+    /// Only references explicitly supplied in inputs or successful callback results
+    /// enter this invocation's registry. Native reference calls and all name lookups
+    /// are denied. Ordinary strings never resolve to references. The caller owns
+    /// application state and authorization policy; the adapter owns transport identity.
+    ///
+    /// JSON leaves retain the JSON codec's normalization and bounds. Each reference
+    /// occurrence costs 96 admission bytes. All named inputs share one value budget
+    /// (including their names as a dictionary). A registry entry also costs 96 bytes;
+    /// at most `value_bytes / 96` distinct references may be admitted in one run.
+    /// On first admission, the registry reserves an additional `value_bytes` from
+    /// shared retained-state capacity until the invocation ends. All other scheduling,
+    /// cancellation, deadlines and limits are the same as `run_with_host`.
+    ///
+    /// Reference equality is semantic identity. Python `is` across boundary imports
+    /// is not an API guarantee. References cannot be ordinarily JSON-serialized.
+    pub async fn run_with_typed_host(
+        &self,
+        source: &str,
+        inputs: &[(String, HostValue)],
+        functions: &[String],
+        host: impl FnMut(&str, HostValue) -> TypedHostFuture + Send,
+    ) -> Result<HostValue, Error> {
         let started = Instant::now();
+        if self.closed.load(Ordering::Acquire) {
+            return Err(Error::Closed);
+        }
+        // Bound the borrowed input-name view before allocating it or scanning
+        // identifiers. Exact combined admission follows in the shared driver.
+        if inputs.len() > self.limits.value_bytes
+            || inputs
+                .iter()
+                .try_fold(0usize, |total, (name, _)| {
+                    total
+                        .checked_add(name.len())
+                        .filter(|total| *total <= self.limits.value_bytes)
+                })
+                .is_none()
+        {
+            return Err(Error::InputValue("named inputs exceed byte limit".into()));
+        }
+        let inputs: Vec<_> = inputs
+            .iter()
+            .map(|(name, value)| (name.as_str(), value))
+            .collect();
+        let registry =
+            ReferenceRegistry::new(self.limits.value_bytes, self.host_retained_state.clone());
+        self.run_with_channel(source, &inputs, functions, registry, host, started)
+            .await
+    }
+
+    async fn run_with_channel<C: HostCodec>(
+        &self,
+        source: &str,
+        input_values: &[(&str, &C::Value)],
+        functions: &[String],
+        mut channel: C,
+        mut host: impl FnMut(&str, C::Value) -> CallbackFuture<C::Value> + Send,
+        started: Instant,
+    ) -> Result<C::Value, Error> {
+        let mut remaining = self.limits.wall_time;
         if self.closed.load(Ordering::Acquire) {
             return Err(Error::Closed);
         }
         if source.len() > self.limits.source_bytes {
             return Err(Error::Limit("source bytes"));
         }
+        let mut input_names = BTreeSet::new();
+        for (name, _) in input_values {
+            if !python_name(name) || !input_names.insert(*name) {
+                return Err(Error::Configuration(format!(
+                    "invalid or duplicate input name {name:?}"
+                )));
+            }
+        }
         let mut names = BTreeSet::new();
         for name in functions {
-            if !python_name(name) || name == "input" || !names.insert(name.as_str()) {
+            if !python_name(name)
+                || input_names.contains(name.as_str())
+                || !names.insert(name.as_str())
+            {
                 return Err(Error::Configuration(format!(
                     "invalid or duplicate host function name {name:?}"
                 )));
             }
         }
-        let mut inputs = vec![(
-            "input".into(),
-            codec::from_json(input, self.limits.value_bytes).map_err(Error::InputValue)?,
-        )];
+        let mut inputs = channel.inputs(input_values, self.limits.value_bytes)?;
         inputs.extend(
             names
                 .iter()
@@ -161,7 +314,7 @@ impl CodeModeFactory {
         remaining = remaining
             .checked_sub(started.elapsed())
             .ok_or(Error::Deadline)?;
-        let mut restore: Option<(Suspended, Value)> = None;
+        let mut restore: Option<(Suspended<C::Value>, C::Value)> = None;
         let mut suspensions = 0usize;
         loop {
             let started = Instant::now();
@@ -173,9 +326,9 @@ impl CodeModeFactory {
                 let restore = restore
                     .take()
                     .map(|(state, value)| {
-                        codec::from_json_classified(&value, self.limits.value_bytes)
+                        channel
+                            .encode(&value, self.limits.value_bytes)
                             .map(|value| (state, value))
-                            .map_err(Error::host_value)
                     })
                     .transpose()?;
                 let mut session = self.pool.checkout(&config).await?;
@@ -194,7 +347,8 @@ impl CodeModeFactory {
                                 object_id: None,
                                 ..
                             }) if function_name == state.name
-                                && codec::arguments(&args, self.limits.value_bytes)
+                                && channel
+                                    .arguments(&args, self.limits.value_bytes)
                                     .ok()
                                     .as_ref()
                                     == Some(&state.args) => {}
@@ -214,11 +368,11 @@ impl CodeModeFactory {
                             )
                             .await?
                     };
-                    self.host_segment(&mut session, event, &names, &mut suspensions)
+                    self.host_segment(&mut session, event, &names, &mut suspensions, &channel)
                         .await
                 }
                 .await;
-                // No worker/permit survives into callback construction or await.
+                // No worker/checkout permit survives into callback construction or await.
                 // Drop also discards the checkout if any active operation is cancelled.
                 let _ = session.terminate().await;
                 result
@@ -285,17 +439,19 @@ impl CodeModeFactory {
             .map_err(|_| Error::Limit("retained state bytes"))
     }
 
-    async fn host_segment(
+    async fn host_segment<C: HostCodec>(
         &self,
         session: &mut Checkout,
         mut event: TurnEvent,
         names: &BTreeSet<&str>,
         suspensions: &mut usize,
-    ) -> Result<Segment, Error> {
+        channel: &C,
+    ) -> Result<Segment<C::Value>, Error> {
         let mut discard_print = on_print_sync(|_, _| {});
         loop {
             if let TurnEvent::Complete(value) = event {
-                return codec::to_json(value.as_ref(), self.limits.value_bytes)
+                return channel
+                    .decode(value.as_ref(), self.limits.value_bytes)
                     .map(Segment::Complete)
                     .map_err(Error::Python);
             }
@@ -312,7 +468,7 @@ impl CodeModeFactory {
                 } => {
                     let response = if object_id.is_none() && names.contains(function_name.as_str())
                     {
-                        match codec::arguments(&args, self.limits.value_bytes) {
+                        match channel.arguments(&args, self.limits.value_bytes) {
                             Ok(args) => {
                                 let snapshot = session.dump().await?;
                                 if snapshot.len() > self.host_limits.snapshot_bytes {
@@ -355,6 +511,9 @@ impl CodeModeFactory {
         }
     }
 }
+
+#[cfg(test)]
+mod typed_tests;
 
 #[cfg(test)]
 mod tests {

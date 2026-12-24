@@ -82,6 +82,56 @@ agent/history abstraction. The higher-level framework supplies typed contracts,
 scheduling, and provenance. `close()` prevents future executions through every
 clone and closes the shared pool; call it after in-flight executions finish.
 
+### Typed host values and opaque references
+
+`run_with_typed_host` opts into named `HostValue` inputs and typed host
+arguments/results. `HostValue` contains JSON scalars/containers plus explicit
+`Reference(HostReference)` leaves. `HostReference::new()` mints a process-local
+identity; cloning preserves it. Keep application state and authorization in the
+caller/framework, for example in a map keyed by `HostReference`.
+
+```rust,no_run
+use lockstep_loop_monty::{CodeModeFactory, Error, HostReference, HostValue};
+
+# async fn example(factory: &CodeModeFactory) -> Result<(), Error> {
+let reference = HostReference::new();
+let result = factory.run_with_typed_host(
+    "returned = echo(value=resource)\nassert returned['value'] == resource\nreturned",
+    &[("resource".into(), reference.clone().into())],
+    &["echo".into()],
+    |_, arguments| Box::pin(async move { Ok(arguments) }),
+).await?;
+assert_eq!(result, HostValue::Object(std::collections::BTreeMap::from([
+    ("value".into(), reference.into()),
+])));
+assert!(result.try_into_json().is_err());
+# Ok(()) }
+```
+
+References cross the VM boundary as native external-function values, **not** JSON
+tokens or Python proxies. Decoding requires the native external-function node,
+its exact sync/non-docstring shape, and membership in the invocation's live
+host-issued registry. Internal names are not valid Python identifiers; strings,
+repr, class names and user-defined functions never confer reference identity.
+Calling a reference is denied; use explicitly allowlisted host functions with
+reference-valued arguments. A successful host callback can return newly minted
+references. Ordinary Rust/Python JSON serialization rejects references, including
+nested occurrences. There is no reference deserializer or persistence format.
+
+The contract is semantic identity/equality, not Python `is` across boundary
+re-materialization. Distinct references remain unequal. In the tested Monty
+1.7.0 paths, native functions also preserve `is` through echo and dump/restore;
+that stronger observation is not the public contract. See
+[API, limits, trust assumptions and evidence](docs/host-references.md).
+The earlier [native host-class probe](docs/host-reference-safety-gate.md) is
+retained: cosmetic attributes did not forge native identity, but distinct empty
+host instances compared equal, so that representation was not selected.
+
+The JSON-only `run_with_host` API is unchanged. Both entrypoints share one
+worker/suspension implementation. Typed programs have no implicit `input` global;
+all supplied names must be distinct ASCII Python identifiers starting with a
+letter, excluding keywords, and may not collide with function names.
+
 ### Async host-callback programs
 
 ```rust,no_run
@@ -173,7 +223,9 @@ wait timeout, recursion/agent budgets and aggregate concurrency/memory bounds;
 there is no timeout while awaiting a child.
 
 Factory clones share an encoded retained-state reservation budget configured by
-`HostLimits::retained_state_bytes` (default **64 MiB**), used only by `run_with_host`.
+`HostLimits::retained_state_bytes` (default **64 MiB**), used by both host entrypoints.
+A typed invocation with references additionally reserves one full `value_bytes`
+allowance for its registry from first reference admission until the run ends.
 Each pending callback
 reserves `dump.len() + 2 * Limits::value_bytes`: the actual encoded dump and one
 full allowance each for the retained comparison arguments and callback result.
@@ -272,8 +324,9 @@ process-dependent hashing/identity as evidence.
 
 Every invocation starts a **fresh interpreter session in a fresh worker process**,
 never an in-process VM, persistent REPL, or state from another invocation.
-Only `run_with_host` restores its own transient VM dumps while scheduling host
-callbacks, as described above; codemode and `run_pure` do not restore dumps.
+Only `run_with_host` and `run_with_typed_host` restore their own transient VM dumps
+while scheduling host callbacks, as described above; codemode and `run_pure` do not
+restore dumps.
 The pool is shared (up to `HostLimits::max_processes`, default four workers), but sessions and environment bindings are
 not. No filesystem mounts, host imports, environment-variable access, network,
 process spawning, or arbitrary host-object methods are exposed. OS calls are
@@ -385,6 +438,7 @@ cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 RUSTDOCFLAGS='-D warnings' cargo doc --no-deps
 MONTY_BIN=/absolute/path/to/monty cargo test --test worker --test host -- --ignored
+MONTY_BIN=/absolute/path/to/monty cargo test --lib --test typed_host --test host_function_probe --test host_reference_probe -- --ignored
 cargo test --example codemode
 cargo test --example prompt_probe         # Unit tests only; no API requests
 MONTY_BIN=/absolute/path/to/monty cargo test --example codemode -- --ignored
@@ -399,8 +453,14 @@ isolation, and `3 / 0 / 1` fresh model requests across fresh/replayed/changed ev
 state/alias/stack/PRNG preservation and callback-once behavior, failures and panics,
 cancellation, host-wait exclusion, cumulative active/VM time, suspension/memory
 limits across restores, bounded dumps, shared retained-state exhaustion without
-waiting, and reservation release on resume/failure/cancellation. They use model
-stand-ins and make no
+waiting, and reservation release on resume/failure/cancellation. Typed reference tests also
+exercise synthetic external identifier calls, dynamic lookup/evaluation and exact
+cross-invocation name guesses. The ignored library tests in
+`src/host/typed_tests.rs` check exact retained-permit recovery at 4/32 KiB capacities,
+including concurrent clones, callback-first references, cancellation/task abort,
+result admission and panic paths; include `--lib` when running real-worker tests.
+See [reference verification evidence](docs/host-references.md#focused-authenticity-and-retained-state-regressions).
+They use model stand-ins and make no
 paid model requests. Passing those selected
 programs does not establish purity for arbitrary Python; the separately named
 process-hashing diagnostic intentionally demonstrates the current limitation.

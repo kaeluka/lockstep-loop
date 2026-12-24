@@ -8,11 +8,16 @@
 //! Monty's public `items`/`pairs` accessors allocate shallow vectors: that part of
 //! traversal cannot be bounded before allocation with the stable 1.7.0 API.
 
-use std::io::{self, Write};
+use std::{
+    collections::BTreeMap,
+    io::{self, Write},
+};
+
+use crate::typed::{HostValue, REFERENCE_BYTES, ReferenceRegistry};
 
 use monty_types::{CallArgs, MontyObject, ObjectRef};
 use serde::Serialize;
-use serde_json::{Map, Number, Value};
+use serde_json::{Number, Value};
 
 const MAX_DEPTH: usize = 32;
 const TOO_LARGE: &str = "encoded JSON exceeds byte limit";
@@ -163,11 +168,99 @@ fn encode(value: &Value, budget: &mut Budget, depth: usize) -> Result<MontyObjec
 }
 
 pub(crate) fn to_json(value: ObjectRef<'_>, max_bytes: usize) -> Result<Value, String> {
-    checked(value, &mut Budget::new(max_bytes), 0)
+    checked(value, &mut Budget::new(max_bytes), 0, None)?
+        .try_into_json()
+        .map_err(|_| UNSUPPORTED.to_owned())
 }
 
-fn checked(value: ObjectRef<'_>, budget: &mut Budget, depth: usize) -> Result<Value, String> {
-    let (json, witness) = decode(value, budget, depth)?;
+pub(crate) fn to_host(
+    value: ObjectRef<'_>,
+    max_bytes: usize,
+    registry: &ReferenceRegistry,
+) -> Result<HostValue, String> {
+    checked(value, &mut Budget::new(max_bytes), 0, Some(registry))
+}
+
+pub(crate) fn from_host_classified(
+    value: &HostValue,
+    max_bytes: usize,
+) -> Result<MontyObject, EncodingError> {
+    let mut budget = Budget::new(max_bytes);
+    encode_host(value, &mut budget, 0).map_err(|message| {
+        if budget.limit_exceeded {
+            EncodingError::Limit(message)
+        } else {
+            EncodingError::Unsupported(message)
+        }
+    })
+}
+
+pub(crate) fn host_inputs(
+    inputs: &[(&str, &HostValue)],
+    max_bytes: usize,
+) -> Result<Vec<(String, MontyObject)>, String> {
+    let mut budget = Budget::new(max_bytes);
+    budget.container(0)?;
+    let mut values = Vec::new();
+    for (index, (name, value)) in inputs.iter().enumerate() {
+        budget.separator(index)?;
+        budget.string(name)?;
+        budget.take(1)?;
+        values.push(((*name).to_owned(), encode_host(value, &mut budget, 1)?));
+    }
+    Ok(values)
+}
+
+fn encode_host(
+    value: &HostValue,
+    budget: &mut Budget,
+    depth: usize,
+) -> Result<MontyObject, String> {
+    match value {
+        HostValue::Null => encode(&Value::Null, budget, depth),
+        HostValue::Bool(v) => encode(&Value::Bool(*v), budget, depth),
+        HostValue::Number(v) => encode(&Value::Number(v.clone()), budget, depth),
+        HostValue::String(v) => {
+            budget.string(v)?;
+            Ok(MontyObject::string(v.clone()))
+        }
+        HostValue::Reference(reference) => {
+            budget.take(REFERENCE_BYTES)?;
+            Ok(reference.object())
+        }
+        HostValue::Array(items) => {
+            budget.container(depth)?;
+            let mut values = Vec::new();
+            for (index, item) in items.iter().enumerate() {
+                budget.separator(index)?;
+                values.push(encode_host(item, budget, depth + 1)?);
+            }
+            Ok(MontyObject::list(values))
+        }
+        HostValue::Object(items) => {
+            budget.container(depth)?;
+            let mut pairs = Vec::new();
+            for (index, (key, value)) in items.iter().enumerate() {
+                budget.separator(index)?;
+                budget.string(key)?;
+                budget.take(1)?;
+                pairs.push((
+                    MontyObject::string(key.clone()),
+                    encode_host(value, budget, depth + 1)?,
+                ));
+            }
+            Ok(MontyObject::dict(pairs))
+        }
+    }
+}
+
+fn checked(
+    value: ObjectRef<'_>,
+    budget: &mut Budget,
+    depth: usize,
+    registry: Option<&ReferenceRegistry>,
+) -> Result<HostValue, String> {
+    let (json, witness) = decode(value, budget, depth, registry)?;
     // type_name() is not a type discriminator: a class instance can be named
     // "dict" (and pairs() also exposes class attributes). Compare with a witness
     // retaining the ORIGINAL Python container/key types and dictionary order,
@@ -185,16 +278,22 @@ fn decode(
     value: ObjectRef<'_>,
     budget: &mut Budget,
     depth: usize,
-) -> Result<(Value, MontyObject), String> {
+    registry: Option<&ReferenceRegistry>,
+) -> Result<(HostValue, MontyObject), String> {
+    if let Some(reference) = registry.and_then(|registry| registry.resolve(value)) {
+        budget.take(REFERENCE_BYTES)?;
+        let witness = reference.object();
+        return Ok((HostValue::Reference(reference), witness));
+    }
     match value.type_name() {
         "NoneType" => {
             budget.take(4)?;
-            Ok((Value::Null, MontyObject::none()))
+            Ok((HostValue::Null, MontyObject::none()))
         }
         "bool" => {
             let value = value.as_bool().ok_or_else(|| UNSUPPORTED.to_owned())?;
             budget.take(if value { 4 } else { 5 })?;
-            Ok((Value::Bool(value), MontyObject::bool(value)))
+            Ok((HostValue::Bool(value), MontyObject::bool(value)))
         }
         "int" => {
             // Do not fall back to as_float(): it also coerces oversized ints.
@@ -203,19 +302,22 @@ fn decode(
                 .ok_or_else(|| "Python integer is outside signed i64 range".to_owned())?;
             let number = Number::from(value);
             budget.encoded(&number)?;
-            Ok((Value::Number(number), MontyObject::int(value)))
+            Ok((HostValue::Number(number), MontyObject::int(value)))
         }
         "float" => {
             let value = value.as_float().ok_or_else(|| UNSUPPORTED.to_owned())?;
             let number =
                 Number::from_f64(value).ok_or_else(|| "Python float must be finite".to_owned())?;
             budget.encoded(&number)?;
-            Ok((Value::Number(number), MontyObject::float(value)))
+            Ok((HostValue::Number(number), MontyObject::float(value)))
         }
         "str" => {
             let value = value.as_str().ok_or_else(|| UNSUPPORTED.to_owned())?;
             budget.string(value)?;
-            Ok((Value::String(value.to_owned()), MontyObject::string(value)))
+            Ok((
+                HostValue::String(value.to_owned()),
+                MontyObject::string(value),
+            ))
         }
         "list" | "tuple" => {
             budget.container(depth)?;
@@ -224,7 +326,7 @@ fn decode(
             let mut witness = Vec::new();
             for (index, value) in values.into_iter().enumerate() {
                 budget.separator(index)?;
-                let (value, exact) = decode(value, budget, depth + 1)?;
+                let (value, exact) = decode(value, budget, depth + 1, registry)?;
                 json.push(value);
                 witness.push(exact);
             }
@@ -233,12 +335,12 @@ fn decode(
             } else {
                 MontyObject::list(witness)
             };
-            Ok((Value::Array(json), witness))
+            Ok((HostValue::Array(json), witness))
         }
         "dict" => {
             budget.container(depth)?;
             let pairs = value.pairs().ok_or_else(|| UNSUPPORTED.to_owned())?;
-            decode_pairs(pairs, budget, depth, true)
+            decode_pairs(pairs, budget, depth, true, registry)
         }
         // Includes cycle placeholders, sets, bytes, Decimal, paths,
         // classes, functions and repr-only values. Actual back edges, if ever
@@ -253,8 +355,9 @@ fn decode_pairs<'a>(
     budget: &mut Budget,
     depth: usize,
     allow_integer_keys: bool,
-) -> Result<(Value, MontyObject), String> {
-    let mut json = Map::new();
+    registry: Option<&ReferenceRegistry>,
+) -> Result<(HostValue, MontyObject), String> {
+    let mut json = BTreeMap::new();
     let mut witness = Vec::new();
     for (index, (key, value)) in pairs.into_iter().enumerate() {
         budget.separator(index)?;
@@ -284,21 +387,39 @@ fn decode_pairs<'a>(
         if json.contains_key(&key) {
             return Err("duplicate JSON object key after conversion".to_owned());
         }
-        let (value, exact) = decode(value, budget, depth + 1)?;
+        let (value, exact) = decode(value, budget, depth + 1, registry)?;
         json.insert(key, value);
         witness.push((original_key, exact));
     }
-    Ok((Value::Object(json), MontyObject::dict(witness)))
+    Ok((HostValue::Object(json), MontyObject::dict(witness)))
 }
 
 pub(crate) fn arguments(args: &CallArgs, max_bytes: usize) -> Result<Value, String> {
+    arguments_inner(args, max_bytes, None)?
+        .try_into_json()
+        .map_err(|_| UNSUPPORTED.to_owned())
+}
+
+pub(crate) fn host_arguments(
+    args: &CallArgs,
+    max_bytes: usize,
+    registry: &ReferenceRegistry,
+) -> Result<HostValue, String> {
+    arguments_inner(args, max_bytes, Some(registry))
+}
+
+fn arguments_inner(
+    args: &CallArgs,
+    max_bytes: usize,
+    registry: Option<&ReferenceRegistry>,
+) -> Result<HostValue, String> {
     let mut positional = args.args();
     let keywords = args.kwargs();
     match (positional.len(), keywords.len()) {
         (0, _) => {
             let mut budget = Budget::new(max_bytes);
             budget.container(0)?;
-            let (json, witness) = decode_pairs(keywords, &mut budget, 0, false)?;
+            let (json, witness) = decode_pairs(keywords, &mut budget, 0, false, registry)?;
             // Check each original value against the type-preserving witness; a call
             // itself has no ObjectRef with which to compare the whole mapping.
             let exact = witness
@@ -317,7 +438,7 @@ pub(crate) fn arguments(args: &CallArgs, max_bytes: usize) -> Result<Value, Stri
             if value.type_name() != "dict" {
                 return Err("positional argument must be a JSON dictionary".to_owned());
             }
-            to_json(value, max_bytes)
+            checked(value, &mut Budget::new(max_bytes), 0, registry)
         }
         _ => Err(
             "expected keyword arguments or exactly one positional dictionary, not both".to_owned(),
@@ -329,6 +450,101 @@ pub(crate) fn arguments(args: &CallArgs, max_bytes: usize) -> Result<Value, Stri
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn typed_reference_codec_normalization_exact_weight_and_json_rejection() {
+        use crate::HostReference;
+        use std::sync::Arc;
+        use tokio::sync::Semaphore;
+        let reference = HostReference::new();
+        let mut registry = ReferenceRegistry::new(1024, Arc::new(Semaphore::new(1024)));
+        registry
+            .register_bounded(&reference.clone().into())
+            .unwrap();
+        let native = MontyObject::dict([(
+            MontyObject::int(-2),
+            MontyObject::tuple([reference.object()]),
+        )]);
+        let expected = HostValue::Object(BTreeMap::from([(
+            "-2".into(),
+            HostValue::Array(vec![reference.clone().into()]),
+        )]));
+        let weight =
+            serde_json::to_vec(&json!({"-2": [null]})).unwrap().len() - 4 + REFERENCE_BYTES;
+        assert_eq!(
+            to_host(native.as_ref(), weight, &registry).unwrap(),
+            expected
+        );
+        assert!(to_host(native.as_ref(), weight - 1, &registry).is_err());
+        assert!(from_host_classified(&expected, weight).is_ok());
+        assert!(matches!(
+            from_host_classified(&expected, weight - 1),
+            Err(EncodingError::Limit(_))
+        ));
+        assert!(to_json(native.as_ref(), usize::MAX).is_err());
+        assert!(to_json(reference.object().as_ref(), usize::MAX).is_err());
+        let positional = CallArgs::from(vec![native.clone()]);
+        assert_eq!(
+            host_arguments(&positional, weight, &registry).unwrap(),
+            expected
+        );
+        assert!(arguments(&positional, usize::MAX).is_err());
+        let mut keyword = CallArgs::default();
+        keyword.push_kwarg("x", native);
+        assert!(host_arguments(&keyword, weight + 6, &registry).is_ok());
+        assert!(host_arguments(&keyword, weight + 5, &registry).is_err());
+    }
+
+    #[test]
+    fn typed_codec_checks_collisions_authenticity_and_depth() {
+        use crate::HostReference;
+        use std::sync::Arc;
+        use tokio::sync::Semaphore;
+        let reference = HostReference::new();
+        let mut registry = ReferenceRegistry::new(1024, Arc::new(Semaphore::new(1024)));
+        registry
+            .register_bounded(&reference.clone().into())
+            .unwrap();
+        let collision = MontyObject::dict([
+            (MontyObject::int(1), reference.object()),
+            (MontyObject::string("1"), reference.object()),
+        ]);
+        assert!(to_host(collision.as_ref(), usize::MAX, &registry).is_err());
+        let bad_key = MontyObject::dict([(reference.object(), MontyObject::none())]);
+        assert!(to_host(bad_key.as_ref(), usize::MAX, &registry).is_err());
+        for name in ["dict", "list", "tuple", "str", "function"] {
+            let class = MontyObject::class_type(
+                name,
+                monty_types::MontyUuid::from_u128(1),
+                false,
+                false,
+                [],
+            );
+            let fake = MontyObject::class_instance(
+                class,
+                monty_types::MontyUuid::from_u128(2),
+                [(MontyObject::string("x"), reference.object())],
+            );
+            assert!(to_host(fake.as_ref(), usize::MAX, &registry).is_err());
+            assert!(to_host(MontyObject::list([fake]).as_ref(), usize::MAX, &registry).is_err());
+        }
+        let mut value = HostValue::from(reference.clone());
+        let mut native = reference.object();
+        for _ in 0..MAX_DEPTH {
+            value = HostValue::Array(vec![value]);
+            native = MontyObject::tuple([native]);
+        }
+        assert!(from_host_classified(&value, usize::MAX).is_ok());
+        assert_eq!(
+            to_host(native.as_ref(), usize::MAX, &registry).unwrap(),
+            value
+        );
+        assert!(matches!(
+            from_host_classified(&HostValue::Array(vec![value]), usize::MAX),
+            Err(EncodingError::Limit(_))
+        ));
+        assert!(to_host(MontyObject::tuple([native]).as_ref(), usize::MAX, &registry).is_err());
+    }
 
     #[test]
     fn exact_json_round_trip_and_byte_boundaries() {
