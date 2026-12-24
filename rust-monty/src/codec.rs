@@ -340,7 +340,8 @@ fn decode(
         "dict" => {
             budget.container(depth)?;
             let pairs = value.pairs().ok_or_else(|| UNSUPPORTED.to_owned())?;
-            decode_pairs(pairs, budget, depth, true, registry)
+            let (items, witness) = decode_pairs(pairs, budget, depth, true, registry)?;
+            Ok((HostValue::Object(items), witness))
         }
         // Includes cycle placeholders, sets, bytes, Decimal, paths,
         // classes, functions and repr-only values. Actual back edges, if ever
@@ -356,7 +357,7 @@ fn decode_pairs<'a>(
     depth: usize,
     allow_integer_keys: bool,
     registry: Option<&ReferenceRegistry>,
-) -> Result<(HostValue, MontyObject), String> {
+) -> Result<(BTreeMap<String, HostValue>, MontyObject), String> {
     let mut json = BTreeMap::new();
     let mut witness = Vec::new();
     for (index, (key, value)) in pairs.into_iter().enumerate() {
@@ -391,7 +392,53 @@ fn decode_pairs<'a>(
         json.insert(key, value);
         witness.push((original_key, exact));
     }
-    Ok((HostValue::Object(json), MontyObject::dict(witness)))
+    Ok((json, MontyObject::dict(witness)))
+}
+
+fn keywords(
+    args: &CallArgs,
+    budget: &mut Budget,
+    registry: Option<&ReferenceRegistry>,
+) -> Result<BTreeMap<String, HostValue>, String> {
+    budget.container(0)?;
+    let (items, witness) = decode_pairs(args.kwargs(), budget, 0, false, registry)?;
+    // A call has no ObjectRef for the whole mapping. Check the original keys
+    // and values against the type-preserving witness individually.
+    let exact = witness
+        .as_ref()
+        .pairs()
+        .ok_or_else(|| UNSUPPORTED.to_owned())?;
+    for ((key, value), (exact_key, exact_value)) in args.kwargs().zip(exact) {
+        if key != exact_key || value != exact_value {
+            return Err(UNSUPPORTED.to_owned());
+        }
+    }
+    Ok(items)
+}
+
+#[derive(Clone, PartialEq)]
+pub(crate) struct ReferenceArguments {
+    pub positional: Vec<HostValue>,
+    pub keywords: BTreeMap<String, HostValue>,
+}
+
+pub(crate) fn reference_arguments(
+    args: &CallArgs,
+    max_bytes: usize,
+    registry: &ReferenceRegistry,
+) -> Result<ReferenceArguments, String> {
+    // One admission allowance for the positional array AND keyword object.
+    let mut budget = Budget::new(max_bytes);
+    budget.container(0)?;
+    let mut positional = Vec::new();
+    for (index, value) in args.args().enumerate() {
+        budget.separator(index)?;
+        positional.push(checked(value, &mut budget, 1, Some(registry))?);
+    }
+    Ok(ReferenceArguments {
+        positional,
+        keywords: keywords(args, &mut budget, Some(registry))?,
+    })
 }
 
 pub(crate) fn arguments(args: &CallArgs, max_bytes: usize) -> Result<Value, String> {
@@ -414,25 +461,8 @@ fn arguments_inner(
     registry: Option<&ReferenceRegistry>,
 ) -> Result<HostValue, String> {
     let mut positional = args.args();
-    let keywords = args.kwargs();
-    match (positional.len(), keywords.len()) {
-        (0, _) => {
-            let mut budget = Budget::new(max_bytes);
-            budget.container(0)?;
-            let (json, witness) = decode_pairs(keywords, &mut budget, 0, false, registry)?;
-            // Check each original value against the type-preserving witness; a call
-            // itself has no ObjectRef with which to compare the whole mapping.
-            let exact = witness
-                .as_ref()
-                .pairs()
-                .ok_or_else(|| UNSUPPORTED.to_owned())?;
-            for ((key, value), (exact_key, exact_value)) in args.kwargs().zip(exact) {
-                if key != exact_key || value != exact_value {
-                    return Err(UNSUPPORTED.to_owned());
-                }
-            }
-            Ok(json)
-        }
+    match (positional.len(), args.kwargs().len()) {
+        (0, _) => keywords(args, &mut Budget::new(max_bytes), registry).map(HostValue::Object),
         (1, 0) => {
             let value = positional.next().ok_or_else(|| UNSUPPORTED.to_owned())?;
             if value.type_name() != "dict" {
@@ -493,6 +523,30 @@ mod tests {
         keyword.push_kwarg("x", native);
         assert!(host_arguments(&keyword, weight + 6, &registry).is_ok());
         assert!(host_arguments(&keyword, weight + 5, &registry).is_err());
+    }
+
+    #[test]
+    fn direct_call_arguments_share_one_budget_and_require_unique_string_keywords() {
+        use crate::HostReference;
+        use std::sync::Arc;
+        use tokio::sync::Semaphore;
+        let reference = HostReference::new();
+        let mut registry = ReferenceRegistry::new(1024, Arc::new(Semaphore::new(1024)));
+        let mut args = CallArgs::from(vec![reference.object(), MontyObject::int(1)]);
+        args.push_kwarg("x", MontyObject::string("雪\n"));
+        assert!(reference_arguments(&args, usize::MAX, &registry).is_err());
+        registry
+            .register_bounded(&reference.clone().into())
+            .unwrap();
+        let weight = REFERENCE_BYTES + "[,1]".len() + r#"{"x":"雪\n"}"#.len();
+        let decoded = reference_arguments(&args, weight, &registry).unwrap();
+        assert_eq!(decoded.positional, [reference.into(), json!(1).into()]);
+        assert_eq!(decoded.keywords["x"], HostValue::String("雪\n".into()));
+        assert!(reference_arguments(&args, weight - 1, &registry).is_err());
+        args.push_kwarg("x", MontyObject::none());
+        assert!(reference_arguments(&args, usize::MAX, &registry).is_err());
+        let bad_key = CallArgs::from((vec![], vec![(MontyObject::int(1), MontyObject::none())]));
+        assert!(reference_arguments(&bad_key, usize::MAX, &registry).is_err());
     }
 
     #[test]

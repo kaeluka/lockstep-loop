@@ -26,6 +26,16 @@ pub async fn run_with_typed_host(
     functions: &[String],
     host: impl FnMut(&str, HostValue) -> TypedHostFuture + Send,
 ) -> Result<HostValue, Error>;
+
+pub async fn run_with_callable_host(
+    &self,
+    source: &str,
+    inputs: &[(String, HostValue)],
+    functions: &[String],
+    host: impl FnMut(&str, HostValue) -> TypedHostFuture + Send,
+    call: impl FnMut(HostReference, Vec<HostValue>, std::collections::BTreeMap<String, HostValue>)
+        -> TypedHostFuture + Send,
+) -> Result<HostValue, Error>;
 ```
 
 `HostReference` implements `Clone`, `Eq`, `Ord`, `Hash`, `Debug`, and `Default`
@@ -40,8 +50,21 @@ are ordinary data and cannot resolve to references.
 Number admission is unchanged: signed-i64 integers and finite floats. Lists and
 tuples become `Array`; dict string keys remain strings and signed-i64 keys become
 collision-checked decimal strings. Reference-valued keys, other unsupported types,
-cycles, fake builtin classes, and ambiguous converted keys are rejected. Arguments
-use kwargs or one positional dict; positional field ordering is not inferred.
+cycles, fake builtin classes, and ambiguous converted keys are rejected. Named
+functions use kwargs or one positional dict; positional field ordering is not inferred.
+
+Only `run_with_callable_host` enables direct calls on references. For `foo(1, x=2)`,
+`call` receives the original identity, `[1]` and `{"x": 2}` as typed values.
+Zero or more positional arguments can accompany keywords. A positional dict
+stays positional. Keyword keys must be unique strings; unlike nested dict keys,
+integers are never converted. The host chooses which calls to authorize.
+References returned by either callback may themselves be called.
+
+`Error::CallRejected(message)` **from `call` only** resumes the pending call with
+Python `ValueError`. Use a script-safe message: Python receives its UTF-8 prefix
+up to `value_bytes` bytes. An uncaught rejection becomes `Error::Python` like any
+other uncaught `ValueError`. All other callback errors (including `CallRejected`
+from `host`) propagate as-is; no retry or Python exception injection occurs.
 
 There is no implicit `input` global. Input and function names must be distinct
 ASCII Python identifiers starting with a letter, excluding keywords. The caller
@@ -84,11 +107,17 @@ This name restriction is essential: Monty 1.7.0's `load_global_callable` synthes
 external-function objects for undefined **identifier** calls. Checking only the
 native function node plus a registry of identifier-like names would not establish
 host-only origin. Here those synthesized names cannot equal a registry name. All
-name/attribute lookup requests are answered with absence. Calls to reference
-objects, unknown functions, and non-allowlisted functions are denied and consume
-suspension allowance. Only the explicit ordinary host-function allowlist is
-executed. In particular, possession of a reference does not cause the adapter to
-treat it as an executable callback.
+name/attribute lookup requests are answered with absence. Unknown calls are
+denied and consume suspension allowance. The ordinary named-function allowlist
+never includes transport names. `run_with_typed_host` denies reference calls.
+
+In callable mode the adapter accepts only a native `FunctionCall` event with
+no receiver (`object_id: None`) and an exact transport name in this invocation's
+registry for direct dispatch. Monty reports the function name, not a callee node,
+on this event, so the nonidentifier restriction above is essential. The adapter
+never parses an ID, looks up a Python string, or injects proxy code. Restore must
+re-announce the same call ID, receiver-less name, route, target identity and
+decoded arguments before delivery of either a result or a rejection.
 
 Among genuine references, Python equality is semantic identity: clones/echoes of
 the same host reference compare equal; distinct references compare unequal.
@@ -104,7 +133,7 @@ the host.
 
 ## Budgets and scheduling
 
-Both host entrypoints use the same `run_with_channel` worker/suspension loop.
+All three host entrypoints use the same `run_with_channel` worker/suspension loop.
 There is no typed-only scheduler. Source/execution/memory/suspension budgets,
 cumulative active wall time, dump bounds, cancellation, panic handling,
 restore-announcement checking and release-before-callback behavior are shared.
@@ -115,7 +144,9 @@ restore-announcement checking and release-before-callback behavior are shared.
   room for its bounded native name and metadata; it is not JSON serialization.
 - All named inputs share **one** `value_bytes` budget as a conceptual dict,
   including key names, separators and one level of container depth.
-- Each argument object, callback result, and final value gets its own value budget.
+- Each call, callback result, and final value gets its own value budget. For a
+  direct call, charge the positional array and keyword object together, including
+  both containers' delimiters, separators and keys. Each starts at depth zero.
 - The invocation registry retains at most `value_bytes / 96` distinct references.
   Repeated occurrences of the same reference do not allocate another entry.
 - On first reference admission, the registry atomically reserves a full
@@ -194,7 +225,10 @@ with `eval`/`exec` (including an explicit namespace) and annotation evaluation v
 produce a reference. Explicit namespace forwarding of existing references still
 works. Strings in namespaces, dictionary keys/values and dynamically assigned
 attributes stay ordinary data at the host boundary. Neither the negative routes
-nor reference invocation dispatch a callback outside the explicit allowlist.
+nor calling the exact name as a string dispatches a reference callback, even in
+callable mode. Separate tests exercise genuine inputs, aliases, named and direct
+callback results, mixed arguments, rejection at the original call site, and
+cancellation and suspension accounting with a one-worker pool.
 
 The ignored real-worker tests in `src/host/typed_tests.rs` intentionally access the
 private semaphore; run them with `cargo test --lib -- --ignored`. They use **32 KiB

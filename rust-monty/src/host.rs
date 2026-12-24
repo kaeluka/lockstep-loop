@@ -1,7 +1,7 @@
 //! Invocation-local suspension scheduling. No dump can enter through the public
 //! API: only bytes just produced by our trusted worker are ever restored.
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     future::{Future, poll_fn},
     panic::AssertUnwindSafe,
     pin::Pin,
@@ -16,7 +16,7 @@ use monty_types::{
 use serde_json::Value;
 use tokio::{sync::OwnedSemaphorePermit, time::Instant};
 
-use crate::typed::{HostValue, ReferenceRegistry};
+use crate::typed::{HostReference, HostValue, ReferenceRegistry};
 use crate::{CodeModeFactory, Error, codec, is_python_exception, python_name, script_error};
 
 /// An owned callback future. Clone/copy any borrowed function name or host state
@@ -37,6 +37,9 @@ trait HostCodec: Send + Sync {
     fn encode(&mut self, value: &Self::Value, max: usize) -> Result<MontyObject, Error>;
     fn decode(&self, value: ObjectRef<'_>, max: usize) -> Result<Self::Value, String>;
     fn arguments(&self, args: &CallArgs, max: usize) -> Result<Self::Value, String>;
+    fn registry(&self) -> Option<&ReferenceRegistry> {
+        None
+    }
 }
 struct JsonCodec;
 impl HostCodec for JsonCodec {
@@ -90,6 +93,9 @@ impl HostCodec for ReferenceRegistry {
     fn arguments(&self, args: &CallArgs, max: usize) -> Result<HostValue, String> {
         codec::host_arguments(args, max, self)
     }
+    fn registry(&self) -> Option<&ReferenceRegistry> {
+        Some(self)
+    }
 }
 
 /// Shared worker capacity and temporary VM-state policy. The encoded-byte
@@ -134,10 +140,60 @@ impl HostLimits {
     }
 }
 
+type ReferenceCallback<'a, V> = dyn FnMut(HostReference, Vec<HostValue>, BTreeMap<String, HostValue>) -> CallbackFuture<V>
+    + Send
+    + 'a;
+
+struct Callbacks<'a, V> {
+    host: &'a mut (dyn FnMut(&str, V) -> CallbackFuture<V> + Send),
+    call: Option<&'a mut ReferenceCallback<'a, V>>,
+}
+
+#[derive(Clone, PartialEq)]
+enum Call<V> {
+    Named(V),
+    Reference(HostReference, codec::ReferenceArguments),
+}
+
+struct Routes<'a> {
+    names: BTreeSet<&'a str>,
+    callable: bool,
+}
+
+impl Routes<'_> {
+    // Used for both the original receiver-less FunctionCall and its restore
+    // announcement. Never resolve a NameLookup or an argument string here.
+    fn decode<C: HostCodec>(
+        &self,
+        channel: &C,
+        name: &str,
+        args: &CallArgs,
+        max: usize,
+    ) -> Result<Option<Call<C::Value>>, String> {
+        if self.names.contains(name) {
+            return channel.arguments(args, max).map(Call::Named).map(Some);
+        }
+        if self.callable
+            && let Some(registry) = channel.registry()
+            && let Some(reference) = registry.resolve_call(name)
+        {
+            let args = codec::reference_arguments(args, max, registry)?;
+            return Ok(Some(Call::Reference(reference, args)));
+        }
+        Ok(None)
+    }
+}
+
+enum Reply<V> {
+    Return(V),
+    Rejected(String),
+}
+
 struct Suspended<V> {
     snapshot: Vec<u8>,
     name: String,
-    args: V,
+    call_id: u32,
+    call: Call<V>,
     // Held through the callback, result validation, checkout and restore/resume.
     // Owned RAII also releases on every error, panic or cancellation path.
     _reservation: OwnedSemaphorePermit,
@@ -146,6 +202,37 @@ struct Suspended<V> {
 enum Segment<V> {
     Complete(V),
     Call(Suspended<V>),
+}
+
+type PendingResume<V> = (Suspended<V>, Reply<V>);
+
+impl<V: Clone> Callbacks<'_, V> {
+    async fn invoke(&mut self, state: Suspended<V>) -> Result<PendingResume<V>, Error> {
+        let mut future = std::panic::catch_unwind(AssertUnwindSafe(|| match state.call.clone() {
+            Call::Named(args) => (self.host)(&state.name, args),
+            Call::Reference(reference, args) => {
+                let call = self.call.as_mut().expect("enabled reference route");
+                call(reference, args.positional, args.keywords)
+            }
+        }))
+        .map_err(|_| Error::HostPanic(state.name.clone()))?;
+        // Catch both synchronous construction and asynchronous poll panics.
+        // Poll inline: cancellation owns and drops the actual host future.
+        let result = poll_fn(|cx| {
+            std::panic::catch_unwind(AssertUnwindSafe(|| future.as_mut().poll(cx))).unwrap_or_else(
+                |_| std::task::Poll::Ready(Err(Error::HostPanic(state.name.clone()))),
+            )
+        })
+        .await;
+        let reply = match result {
+            Ok(value) => Reply::Return(value),
+            Err(Error::CallRejected(message)) if matches!(state.call, Call::Reference(..)) => {
+                Reply::Rejected(message)
+            }
+            Err(error) => return Err(error),
+        };
+        Ok((state, reply))
+    }
 }
 
 impl CodeModeFactory {
@@ -180,14 +267,17 @@ impl CodeModeFactory {
         source: &str,
         input: &Value,
         functions: &[String],
-        host: impl FnMut(&str, Value) -> HostFuture + Send,
+        mut host: impl FnMut(&str, Value) -> HostFuture + Send,
     ) -> Result<Value, Error> {
         self.run_with_channel(
             source,
             &[("input", input)],
             functions,
             JsonCodec,
-            host,
+            Callbacks {
+                host: &mut host,
+                call: None,
+            },
             Instant::now(),
         )
         .await
@@ -218,7 +308,61 @@ impl CodeModeFactory {
         source: &str,
         inputs: &[(String, HostValue)],
         functions: &[String],
-        host: impl FnMut(&str, HostValue) -> TypedHostFuture + Send,
+        mut host: impl FnMut(&str, HostValue) -> TypedHostFuture + Send,
+    ) -> Result<HostValue, Error> {
+        self.run_typed(
+            source,
+            inputs,
+            functions,
+            Callbacks {
+                host: &mut host,
+                call: None,
+            },
+        )
+        .await
+    }
+
+    /// Like [`Self::run_with_typed_host`], but also dispatch direct Python calls
+    /// on references admitted by this program's inputs or successful callbacks.
+    /// `foo(1, x=2)` passes the genuine reference, positional values in order,
+    /// and string-keyed keywords to `call`. The two containers share one value
+    /// budget. Named functions still use `host` and its kwargs/one-dict contract.
+    ///
+    /// Only `call` may return [`Error::CallRejected`] to raise a catchable
+    /// Python `ValueError` at that call site. Its message is visible to Python,
+    /// capped at `value_bytes` UTF-8 bytes. All other callback errors propagate.
+    /// The caller is responsible for authorizing each use of a reference.
+    pub async fn run_with_callable_host(
+        &self,
+        source: &str,
+        inputs: &[(String, HostValue)],
+        functions: &[String],
+        mut host: impl FnMut(&str, HostValue) -> TypedHostFuture + Send,
+        mut call: impl FnMut(
+            HostReference,
+            Vec<HostValue>,
+            BTreeMap<String, HostValue>,
+        ) -> TypedHostFuture
+        + Send,
+    ) -> Result<HostValue, Error> {
+        self.run_typed(
+            source,
+            inputs,
+            functions,
+            Callbacks {
+                host: &mut host,
+                call: Some(&mut call),
+            },
+        )
+        .await
+    }
+
+    async fn run_typed(
+        &self,
+        source: &str,
+        inputs: &[(String, HostValue)],
+        functions: &[String],
+        callbacks: Callbacks<'_, HostValue>,
     ) -> Result<HostValue, Error> {
         let started = Instant::now();
         if self.closed.load(Ordering::Acquire) {
@@ -244,7 +388,7 @@ impl CodeModeFactory {
             .collect();
         let registry =
             ReferenceRegistry::new(self.limits.value_bytes, self.host_retained_state.clone());
-        self.run_with_channel(source, &inputs, functions, registry, host, started)
+        self.run_with_channel(source, &inputs, functions, registry, callbacks, started)
             .await
     }
 
@@ -254,7 +398,7 @@ impl CodeModeFactory {
         input_values: &[(&str, &C::Value)],
         functions: &[String],
         mut channel: C,
-        mut host: impl FnMut(&str, C::Value) -> CallbackFuture<C::Value> + Send,
+        mut callbacks: Callbacks<'_, C::Value>,
         started: Instant,
     ) -> Result<C::Value, Error> {
         let mut remaining = self.limits.wall_time;
@@ -289,6 +433,10 @@ impl CodeModeFactory {
                 .iter()
                 .map(|name| ((*name).into(), MontyObject::function(*name, None))),
         );
+        let routes = Routes {
+            names,
+            callable: callbacks.call.is_some(),
+        };
         let config = ReplConfig {
             script_name: "program.py".into(),
             limits: Some(ResourceLimits {
@@ -314,7 +462,7 @@ impl CodeModeFactory {
         remaining = remaining
             .checked_sub(started.elapsed())
             .ok_or(Error::Deadline)?;
-        let mut restore: Option<(Suspended<C::Value>, C::Value)> = None;
+        let mut restore: Option<PendingResume<C::Value>> = None;
         let mut suspensions = 0usize;
         loop {
             let started = Instant::now();
@@ -325,16 +473,26 @@ impl CodeModeFactory {
                 // Validate callback results before acquiring a worker.
                 let restore = restore
                     .take()
-                    .map(|(state, value)| {
-                        channel
-                            .encode(&value, self.limits.value_bytes)
-                            .map(|value| (state, value))
+                    .map(|(state, reply)| {
+                        let response = match reply {
+                            Reply::Return(value) => ResumeValue::Return(
+                                channel.encode(&value, self.limits.value_bytes)?,
+                            ),
+                            Reply::Rejected(message) => {
+                                let end = message.floor_char_boundary(self.limits.value_bytes);
+                                ResumeValue::Error(MontyException::new(
+                                    ExcType::ValueError,
+                                    Some(message[..end].to_owned()),
+                                ))
+                            }
+                        };
+                        Ok::<_, Error>((state, response))
                     })
                     .transpose()?;
                 let mut session = self.pool.checkout(&config).await?;
                 let result = async {
                     let mut discard_print = on_print_sync(|_, _| {});
-                    let event = if let Some((state, value)) = restore {
+                    let event = if let Some((state, response)) = restore {
                         let (event, _) = session
                             .restore(state.snapshot, vec![], &mut discard_print)
                             .await?;
@@ -344,19 +502,25 @@ impl CodeModeFactory {
                             Some(TurnEvent::FunctionCall {
                                 function_name,
                                 args,
+                                call_id,
                                 object_id: None,
                                 ..
-                            }) if function_name == state.name
-                                && channel
-                                    .arguments(&args, self.limits.value_bytes)
+                            }) if call_id == state.call_id
+                                && function_name == state.name
+                                && routes
+                                    .decode(
+                                        &channel,
+                                        &function_name,
+                                        &args,
+                                        self.limits.value_bytes,
+                                    )
                                     .ok()
+                                    .flatten()
                                     .as_ref()
-                                    == Some(&state.args) => {}
+                                    == Some(&state.call) => {}
                             _ => return Err(Error::Host("restored VM suspension mismatch".into())),
                         }
-                        session
-                            .resume(ResumeValue::Return(value), &mut discard_print)
-                            .await?
+                        session.resume(response, &mut discard_print).await?
                     } else {
                         session
                             .feed(
@@ -368,7 +532,7 @@ impl CodeModeFactory {
                             )
                             .await?
                     };
-                    self.host_segment(&mut session, event, &names, &mut suspensions, &channel)
+                    self.host_segment(&mut session, event, &routes, &mut suspensions, &channel)
                         .await
                 }
                 .await;
@@ -397,26 +561,7 @@ impl CodeModeFactory {
             })?;
             match segment {
                 Segment::Complete(value) => return Ok(value),
-                Segment::Call(state) => {
-                    let mut future = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                        host(&state.name, state.args.clone())
-                    }))
-                    .map_err(|_| Error::HostPanic(state.name.clone()))?;
-                    // Catch both synchronous construction and asynchronous poll panics.
-                    // Poll inline: cancellation owns and drops the actual host future.
-                    let value = poll_fn(|cx| {
-                        match std::panic::catch_unwind(AssertUnwindSafe(|| {
-                            future.as_mut().poll(cx)
-                        })) {
-                            Ok(poll) => poll,
-                            Err(_) => {
-                                std::task::Poll::Ready(Err(Error::HostPanic(state.name.clone())))
-                            }
-                        }
-                    })
-                    .await?;
-                    restore = Some((state, value));
-                }
+                Segment::Call(state) => restore = Some(callbacks.invoke(state).await?),
             }
         }
     }
@@ -443,7 +588,7 @@ impl CodeModeFactory {
         &self,
         session: &mut Checkout,
         mut event: TurnEvent,
-        names: &BTreeSet<&str>,
+        routes: &Routes<'_>,
         suspensions: &mut usize,
         channel: &C,
     ) -> Result<Segment<C::Value>, Error> {
@@ -463,13 +608,15 @@ impl CodeModeFactory {
                 TurnEvent::FunctionCall {
                     function_name,
                     args,
+                    call_id,
                     object_id,
                     ..
                 } => {
-                    let response = if object_id.is_none() && names.contains(function_name.as_str())
-                    {
-                        match channel.arguments(&args, self.limits.value_bytes) {
-                            Ok(args) => {
+                    let response = if object_id.is_none() {
+                        match routes.decode(channel, &function_name, &args, self.limits.value_bytes)
+                        {
+                            Ok(None) => ResumeValue::NotFound,
+                            Ok(Some(call)) => {
                                 let snapshot = session.dump().await?;
                                 if snapshot.len() > self.host_limits.snapshot_bytes {
                                     return Err(Error::Limit("snapshot bytes"));
@@ -478,7 +625,8 @@ impl CodeModeFactory {
                                 return Ok(Segment::Call(Suspended {
                                     snapshot,
                                     name: function_name,
-                                    args,
+                                    call_id,
+                                    call,
                                     _reservation: reservation,
                                 }));
                             }

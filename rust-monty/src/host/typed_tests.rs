@@ -195,6 +195,71 @@ async fn tight_capacity_concurrent_clones_recover_after_completion_drop_and_task
 
 #[tokio::test]
 #[ignore = "requires native Monty 1.7.0"]
+async fn direct_calls_release_the_worker_and_recover_all_permits() -> TestResult {
+    let factory = factory(VALUE, CAPACITY).await?;
+    let inputs = [("foo".into(), HostReference::new().into())];
+    let (tx, rx) = oneshot::channel();
+    let mut tx = Some(tx);
+    let mut run = Box::pin(factory.run_with_callable_host(
+        "foo(1, x=2)",
+        &inputs,
+        &[],
+        |_, _| panic!("unexpected named call"),
+        |_, _, _| {
+            let tx = tx.take().unwrap();
+            let child = factory.clone();
+            Box::pin(async move {
+                // The only worker must be available to a nested invocation.
+                child
+                    .run_with_host("42", &serde_json::Value::Null, &[], |_, _| unreachable!())
+                    .await?;
+                tx.send(()).unwrap();
+                std::future::pending().await
+            })
+        },
+    ));
+    tokio::select! {
+        result = &mut run => panic!("unexpected completion: {result:?}"),
+        ready = tokio::time::timeout(Duration::from_secs(5), rx) => ready??,
+    }
+    assert!(factory.host_retained_state.available_permits() < VALUE);
+    drop(run);
+    assert_recovered(&factory);
+
+    let result = factory
+        .run_with_callable_host(
+            "foo()",
+            &inputs,
+            &[],
+            |_, _| unreachable!(),
+            |_, _, _| Box::pin(async { panic!("expected direct callback poll panic") }),
+        )
+        .await;
+    assert!(matches!(result, Err(Error::HostPanic(_))));
+    assert_recovered(&factory);
+
+    let mut calls = 0;
+    let result = factory.run_with_callable_host(
+        "for i in range(10):\n    try:\n        foo()\n    except ValueError as e:\n        assert len(str(e)) == 2730",
+        &inputs, &[], |_, _| unreachable!(), |_, _, _| {
+            calls += 1;
+            Box::pin(async { Err(Error::CallRejected("雪".repeat(VALUE))) })
+        },
+    ).await;
+    assert!(
+        matches!(result, Err(Error::Limit("suspensions")))
+            || matches!(&result,
+        Err(Error::Sandbox(monty_pool::PoolError::Runtime(e))) if e.exc_type() == monty_types::ExcType::RuntimeError),
+        "{result:?}"
+    );
+    assert_eq!(calls, factory.limits.suspensions);
+    successor(&factory).await?;
+    factory.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires native Monty 1.7.0"]
 async fn first_callback_reference_admission_is_lazy_fail_fast_and_recovers_exactly() -> TestResult {
     let factory = factory(VALUE, CAPACITY).await?;
     let mut blocker = None;

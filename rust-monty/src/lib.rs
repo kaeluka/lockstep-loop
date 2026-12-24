@@ -50,7 +50,7 @@ pub struct Limits {
     pub suspensions: usize,
     pub execution_time: Duration,
     /// Whole invocation deadline, including pool checkout and host round trips.
-    /// Both host entrypoints exclude time inside the async host callback, but charge
+    /// All host entrypoints exclude time inside the async host callback, but charge
     /// all active segments (including checkout, dump, terminate and restore).
     /// Checked between synchronous host callbacks, not inside them.
     pub wall_time: Duration,
@@ -83,6 +83,10 @@ pub enum Error {
     /// A caller-identified invalid request, not an unforeseen callback failure.
     #[error("invalid host request: {0}")]
     HostRequest(String),
+    /// Only the direct reference callback of `run_with_callable_host` can raise
+    /// a catchable Python `ValueError` this way. The message is script-visible.
+    #[error("host reference call rejected: {0}")]
+    CallRejected(String),
     #[error("host tool {0:?} panicked")]
     HostPanic(String),
     #[error("host tool returned an unsupported JSON value: {0}")]

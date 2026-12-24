@@ -113,10 +113,46 @@ tokens or Python proxies. Decoding requires the native external-function node,
 its exact sync/non-docstring shape, and membership in the invocation's live
 host-issued registry. Internal names are not valid Python identifiers; strings,
 repr, class names and user-defined functions never confer reference identity.
-Calling a reference is denied; use explicitly allowlisted host functions with
-reference-valued arguments. A successful host callback can return newly minted
-references. Ordinary Rust/Python JSON serialization rejects references, including
-nested occurrences. There is no reference deserializer or persistence format.
+`run_with_typed_host` denies direct reference calls. Named host functions can
+accept and return references. Ordinary Rust/Python JSON serialization rejects
+references, including nested occurrences. There is no reference deserializer or
+persistence format.
+
+To allow `foo(1, x=2)` on a genuine input or callback-issued reference, opt into
+`run_with_callable_host`. Its first four arguments are unchanged. The fifth
+callback receives the exact reference, positional values in order, and a
+`BTreeMap` of keyword arguments. Unlike named functions, a positional dict stays
+positional. Both argument containers share one `value_bytes` budget.
+
+```rust,no_run
+use lockstep_loop_monty::{CodeModeFactory, Error, HostReference, HostValue};
+use serde_json::json;
+
+# async fn example(factory: &CodeModeFactory) -> Result<(), Error> {
+let foo = HostReference::new();
+let result = factory.run_with_callable_host(
+    "foo(1, x=2)",
+    &[("foo".into(), foo.clone().into())],
+    &[],
+    |_, _| unreachable!("no named functions"),
+    |target, args, kwargs| {
+        let allowed = target == foo && args.len() == 1 && kwargs.contains_key("x");
+        Box::pin(async move {
+            if !allowed {
+                return Err(Error::CallRejected("unexpected call".into()));
+            }
+            Ok(HostValue::Array(vec![args[0].clone(), kwargs["x"].clone()]))
+        })
+    },
+).await?;
+assert_eq!(result, HostValue::from(json!([1, 2])));
+# Ok(()) }
+```
+
+The caller authorizes every use. Only `Error::CallRejected(message)` from the
+**direct reference callback** becomes a catchable Python `ValueError` at that
+call site. Its message is visible to the program. Other callback errors, including
+`CallRejected` from a named function, propagate to Rust without resuming Python.
 
 The contract is semantic identity/equality, not Python `is` across boundary
 re-materialization. Distinct references remain unequal. In the tested Monty
@@ -127,7 +163,7 @@ The earlier [native host-class probe](docs/host-reference-safety-gate.md) is
 retained: cosmetic attributes did not forge native identity, but distinct empty
 host instances compared equal, so that representation was not selected.
 
-The JSON-only `run_with_host` API is unchanged. Both entrypoints share one
+The JSON-only `run_with_host` API is unchanged. All three entrypoints share one
 worker/suspension implementation. Typed programs have no implicit `input` global;
 all supplied names must be distinct ASCII Python identifiers starting with a
 letter, excluding keywords, and may not collide with function names.
@@ -223,7 +259,7 @@ wait timeout, recursion/agent budgets and aggregate concurrency/memory bounds;
 there is no timeout while awaiting a child.
 
 Factory clones share an encoded retained-state reservation budget configured by
-`HostLimits::retained_state_bytes` (default **64 MiB**), used by both host entrypoints.
+`HostLimits::retained_state_bytes` (default **64 MiB**), used by all host entrypoints.
 A typed invocation with references additionally reserves one full `value_bytes`
 allowance for its registry from first reference admission until the run ends.
 Each pending callback
@@ -324,7 +360,7 @@ process-dependent hashing/identity as evidence.
 
 Every invocation starts a **fresh interpreter session in a fresh worker process**,
 never an in-process VM, persistent REPL, or state from another invocation.
-Only `run_with_host` and `run_with_typed_host` restore their own transient VM dumps
+Only the three `run_with_*host` methods restore their own transient VM dumps
 while scheduling host callbacks, as described above; codemode and `run_pure` do not
 restore dumps.
 The pool is shared (up to `HostLimits::max_processes`, default four workers), but sessions and environment bindings are
@@ -454,7 +490,8 @@ state/alias/stack/PRNG preservation and callback-once behavior, failures and pan
 cancellation, host-wait exclusion, cumulative active/VM time, suspension/memory
 limits across restores, bounded dumps, shared retained-state exhaustion without
 waiting, and reservation release on resume/failure/cancellation. Typed reference tests also
-exercise synthetic external identifier calls, dynamic lookup/evaluation and exact
+exercise callable inputs and callback results, mixed arguments, catchable rejection,
+synthetic external identifier calls, dynamic lookup/evaluation and exact
 cross-invocation name guesses. The ignored library tests in
 `src/host/typed_tests.rs` check exact retained-permit recovery at 4/32 KiB capacities,
 including concurrent clones, callback-first references, cancellation/task abort,

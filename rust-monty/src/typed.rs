@@ -168,6 +168,12 @@ impl ReferenceRegistry {
         Ok(())
     }
 
+    /// Only for a native, receiver-less FunctionCall event. Monty can synthesize
+    /// unresolved identifier calls, but never our nonidentifier transport names.
+    pub(crate) fn resolve_call(&self, function_name: &str) -> Option<HostReference> {
+        self.entries.get(function_name).cloned()
+    }
+
     pub(crate) fn resolve(&self, value: ObjectRef<'_>) -> Option<HostReference> {
         // Never consult type_name, repr, a Python attribute, or an ordinary string.
         // The native discriminant distinguishes external functions from sandbox
@@ -237,10 +243,14 @@ mod tests {
         let a = HostReference::new();
         let mut registry = ReferenceRegistry::new(1024, Arc::new(Semaphore::new(1024)));
         assert!(registry.resolve(a.object().as_ref()).is_none());
+        assert_eq!(registry.resolve_call(&a.name()), None);
         registry
             .register_bounded(&HostValue::from(a.clone()))
             .unwrap();
         assert_eq!(registry.resolve(a.object().as_ref()), Some(a.clone()));
+        assert_eq!(registry.resolve_call(&a.name()), Some(a.clone()));
+        assert_eq!(registry.resolve_call(&HostReference::new().name()), None);
+        assert_eq!(registry.resolve_call("guessed_reference_1"), None);
         for fake in [
             MontyObject::string(a.name()),
             MontyObject::repr(format!("<function '{}' external>", a.name())),

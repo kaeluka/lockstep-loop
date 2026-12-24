@@ -96,6 +96,204 @@ async fn nested_inputs_callbacks_minting_echo_and_semantic_identity() -> TestRes
 
 #[tokio::test]
 #[ignore = "requires native Monty 1.7.0"]
+async fn callable_inputs_and_results_preserve_targets_and_mixed_arguments() -> TestResult {
+    let factory = CodeModeFactory::new(worker(), Limits::default()).await?;
+    let foo = HostReference::new();
+    let bar = HostReference::new();
+    let baz = HostReference::new();
+    let mut calls = Vec::new();
+    let mut named = 0;
+    let result = factory
+        .run_with_callable_host(
+            r#"
+alias = foo
+assert foo(1, x=2) == 3
+bar = mint({'original': alias})['items'][0]
+baz = bar({-2: (foo, 4)}, '雪', nested=[bar, foo])
+assert baz != foo and baz != bar
+[baz(), alias({'x': 2}), bar]
+"#,
+            &[("foo".into(), foo.clone().into())],
+            &["mint".into()],
+            |name, args| {
+                named += 1;
+                assert_eq!(name, "mint");
+                assert_eq!(args, object([("original", foo.clone().into())]));
+                let result = object([("items", HostValue::Array(vec![bar.clone().into()]))]);
+                Box::pin(async move { Ok(result) })
+            },
+            |target, args, kwargs| {
+                calls.push((target, args, kwargs));
+                let result = match calls.len() {
+                    1 => HostValue::from(json!(3)),
+                    2 => baz.clone().into(),
+                    3 => foo.clone().into(),
+                    4 => HostValue::Null,
+                    _ => panic!("redispatched a restored call"),
+                };
+                Box::pin(async move { Ok(result) })
+            },
+        )
+        .await?;
+    assert_eq!(named, 1);
+    assert_eq!(
+        calls,
+        vec![
+            (
+                foo.clone(),
+                vec![json!(1).into()],
+                BTreeMap::from([("x".into(), json!(2).into())])
+            ),
+            (
+                bar.clone(),
+                vec![
+                    object([(
+                        "-2",
+                        HostValue::Array(vec![foo.clone().into(), json!(4).into()])
+                    )]),
+                    json!("雪").into()
+                ],
+                BTreeMap::from([(
+                    "nested".into(),
+                    HostValue::Array(vec![bar.clone().into(), foo.clone().into()])
+                )])
+            ),
+            (baz, vec![], BTreeMap::new()),
+            (foo.clone(), vec![json!({"x":2}).into()], BTreeMap::new()),
+        ]
+    );
+    assert_eq!(
+        result,
+        HostValue::Array(vec![foo.into(), HostValue::Null, bar.into()])
+    );
+    factory.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires native Monty 1.7.0"]
+async fn only_direct_call_rejection_resumes_as_value_error() -> TestResult {
+    let factory = CodeModeFactory::new(worker(), Limits::default()).await?;
+    let inputs = [("foo".into(), HostReference::new().into())];
+    let mut calls = 0;
+    let result = factory
+        .run_with_callable_host(
+            r#"
+def invoke(f):
+    trace = ['before']
+    try:
+        f(1)
+        trace.append('unexpected')
+    except ValueError as e:
+        trace.append(str(e))
+    trace.append(f(2))
+    return trace
+invoke(foo)
+"#,
+            &inputs,
+            &[],
+            no_host,
+            |target, args, _| {
+                calls += 1;
+                assert_eq!(HostValue::from(target), inputs[0].1);
+                assert_eq!(args, [HostValue::from(json!(calls))]);
+                let first = calls == 1;
+                Box::pin(async move {
+                    if first {
+                        Err(Error::CallRejected("not allowed".into()))
+                    } else {
+                        Ok(HostValue::Bool(true))
+                    }
+                })
+            },
+        )
+        .await?;
+    assert_eq!(
+        result.try_into_json()?,
+        json!(["before", "not allowed", true])
+    );
+    assert_eq!(calls, 2);
+    let result = factory
+        .run_with_callable_host("foo()", &inputs, &[], no_host, |_, _, _| {
+            Box::pin(async { Err(Error::CallRejected("denied".into())) })
+        })
+        .await;
+    assert!(
+        matches!(result, Err(Error::Python(message)) if message.contains("ValueError: denied"))
+    );
+    let result = factory
+        .run_with_callable_host(
+            "try:\n    foo()\nexcept Exception:\n    pass",
+            &inputs,
+            &[],
+            no_host,
+            |_, _, _| Box::pin(async { Err(Error::HostRequest("fatal".into())) }),
+        )
+        .await;
+    assert!(matches!(result, Err(Error::HostRequest(_))));
+    let result = factory
+        .run_with_callable_host(
+            "try:\n    named()\nexcept Exception:\n    pass",
+            &inputs,
+            &["named".into()],
+            |_, _| Box::pin(async { Err(Error::CallRejected("not a direct call".into())) }),
+            |_, _, _| panic!("not a reference"),
+        )
+        .await;
+    assert!(matches!(result, Err(Error::CallRejected(_))));
+    factory.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires native Monty 1.7.0"]
+async fn invalid_reference_arguments_raise_type_error_without_dispatch() -> TestResult {
+    let factory = CodeModeFactory::new(
+        worker(),
+        Limits {
+            value_bytes: 128,
+            ..Limits::default()
+        },
+    )
+    .await?;
+    let source = r#"
+class dict:
+    pass
+class function:
+    def __repr__(self):
+        return repr(foo)
+deep = 1
+for i in range(32):
+    deep = [deep]
+rejected = 0
+for attempt in [lambda: foo(foo, x=foo), lambda: foo('a'*70, x='b'*70),
+                lambda: foo(deep), lambda: foo(x=deep), lambda: foo(**{1: 2}),
+                lambda: foo(x=1, **{'x': 2}),
+                lambda: foo({1: 2, '1': 3}), lambda: foo(function()),
+                lambda: foo(dict()), lambda: foo(x=dict()), lambda: foo(named),
+                lambda: named(1, x=2)]:
+    try:
+        attempt()
+    except TypeError:
+        rejected += 1
+rejected
+"#;
+    let result = factory
+        .run_with_callable_host(
+            source,
+            &[("foo".into(), HostReference::new().into())],
+            &["named".into()],
+            no_host,
+            |_, _, _| panic!("bad arguments reached callback"),
+        )
+        .await?;
+    assert_eq!(result.try_into_json()?, json!(12));
+    factory.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires native Monty 1.7.0"]
 async fn strings_spoofs_functions_and_unknown_names_never_become_references() -> TestResult {
     let factory = CodeModeFactory::new(worker(), Limits::default()).await?;
     let inputs = [("reference".into(), HostReference::new().into())];
@@ -451,6 +649,8 @@ def probe(operation):
         errors.append('ACCEPTED')
     except Exception as error:
         errors.append(type(error).__name__)
+probe(lambda: guess())
+probe(lambda: {'reference': guess}['reference']())
 probe(lambda: guessed_reference_1())
 probe(lambda: eval('guessed_reference_1()'))
 probe(lambda: exec('guessed_reference_1()'))
@@ -494,32 +694,36 @@ sink(text=guess, keyed={guess: guess}, attribute=getattr(bag, guess))
             HostReference::new()
         };
         let mut calls = 0;
+        let inputs = [
+            ("reference".into(), current.clone().into()),
+            ("guess".into(), HostValue::String(guess.into())),
+        ];
+        let functions = ["sink".into()];
+        let mut sink = |name: &str, args: HostValue| {
+            calls += 1;
+            assert_eq!(name, "sink");
+            assert_eq!(
+                args.clone().try_into_json().unwrap(),
+                json!({"text": guess, "keyed": {guess: guess}, "attribute": guess})
+            );
+            echo(name, args)
+        };
         let result = factory
-            .run_with_typed_host(
-                source,
-                &[
-                    ("reference".into(), current.clone().into()),
-                    ("guess".into(), HostValue::String(guess.into())),
-                ],
-                &["sink".into()],
-                |name, args| {
-                    calls += 1;
-                    assert_eq!(name, "sink");
-                    assert_eq!(
-                        args.clone().try_into_json().unwrap(),
-                        json!({
-                            "text": guess, "keyed": {guess: guess}, "attribute": guess,
-                        })
-                    );
-                    echo(name, args)
-                },
-            )
+            .run_with_typed_host(source, &inputs, &functions, &mut sink)
             .await?;
-        assert_eq!(calls, 1);
+        let callable = factory
+            .run_with_callable_host(source, &inputs, &functions, sink, |_, _, _| {
+                panic!("synthetic lookup or ordinary data dispatched a reference")
+            })
+            .await?;
+        assert_eq!(result, callable);
+        assert_eq!(calls, 2);
         assert_eq!(
             result,
             HostValue::Array(vec![
                 HostValue::from(json!([
+                    "TypeError",
+                    "TypeError",
                     "NameError",
                     "NameError",
                     "NameError",
