@@ -290,13 +290,29 @@ async fn documents_process_hashing_is_not_made_stable_by_seeded_random() -> Test
 
 #[tokio::test]
 #[ignore = "requires the native Monty 1.7.0 worker"]
-async fn bounds_execution_memory_values_and_host_calls() -> TestResult {
+async fn callbacks_can_exceed_montys_implicit_default() -> TestResult {
+    let factory = CodeModeFactory::new(worker(), Limits::default()).await?;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let tool = factory.tool([read_tool(1, calls.clone())])?;
+    let count = monty_types::DEFAULT_MAX_SUSPENSIONS + 1;
+    let code = format!("total = 0\nfor i in range({count}):\n    total += read_value()\ntotal");
+    assert_eq!(
+        tool.execute(&json!({"code":code})).await?,
+        json!({"ok":true,"value":count})
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), count);
+    factory.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires the native Monty 1.7.0 worker"]
+async fn bounds_execution_memory_values_and_host_call_loops() -> TestResult {
     let limits = Limits {
         execution_time: Duration::from_millis(100),
         wall_time: Duration::from_secs(3),
         value_bytes: 128,
         source_bytes: 1024,
-        suspensions: 3,
         ..Limits::default()
     };
     let factory = CodeModeFactory::new(worker(), limits).await?;
@@ -317,7 +333,7 @@ async fn bounds_execution_memory_values_and_host_calls() -> TestResult {
         tool.execute(&json!({"code":"while True: read_value()"}))
             .await
     ));
-    assert!(calls.load(Ordering::SeqCst) <= 3);
+    assert!(calls.load(Ordering::SeqCst) > 0);
     assert!(
         tool.execute(&json!({"code":"'x' * (512 * 1024 * 1024)"}))
             .await

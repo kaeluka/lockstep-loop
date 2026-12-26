@@ -46,8 +46,6 @@ pub struct Limits {
     /// share one budget. A typed run's reference registry has a separate allowance
     /// of this size, reserved from shared retained-state capacity while live.
     pub value_bytes: usize,
-    /// Counts every suspension, including denied calls and unresolved names.
-    pub suspensions: usize,
     pub execution_time: Duration,
     /// Whole invocation deadline, including pool checkout and host round trips.
     /// All host entrypoints exclude time inside the async host callback, but charge
@@ -61,9 +59,37 @@ impl Default for Limits {
             memory_bytes: 64 * 1024 * 1024,
             source_bytes: 64 * 1024,
             value_bytes: 256 * 1024,
-            suspensions: 100,
             execution_time: Duration::from_secs(2),
             wall_time: Duration::from_secs(10),
+        }
+    }
+}
+
+impl Limits {
+    fn repl_config(&self, script_name: &str) -> ReplConfig {
+        ReplConfig {
+            script_name: script_name.into(),
+            limits: Some(ResourceLimits {
+                max_memory: Some(self.memory_bytes),
+                max_feed_duration: Some(self.execution_time),
+                max_turn_duration: Some(self.execution_time),
+                max_recursion_depth: 100,
+                // Monty 1.7 requires a usize here; omitting it reinstates its
+                // finite default. Use the full counter range, not a call budget.
+                max_suspensions: usize::MAX,
+                ..Default::default()
+            }),
+            os_policy: OsPolicy {
+                datetime: DateTimeSource::Fixed {
+                    unix_seconds: 0,
+                    microsecond: 0,
+                },
+                random_start: RandomStart::Seed(RandomSeed::Int(0.into())),
+                sleep: SleepMode::CallHost,
+                ..Default::default()
+            },
+            stream_async_calls: false,
+            ..Default::default()
         }
     }
 }
@@ -158,7 +184,6 @@ impl CodeModeFactory {
         if limits.memory_bytes == 0
             || limits.source_bytes == 0
             || limits.value_bytes == 0
-            || limits.suspensions == 0
             || limits.execution_time.is_zero()
             || limits.wall_time.is_zero()
         {
@@ -272,12 +297,11 @@ impl CodeModeFactory {
              integer keys serialize as decimal strings (collisions are errors). Other \
              dictionary key types are unsupported; keyword names remain strings. Nested \
              values are capped at depth 32. Results are {{ok:true,value:...}} or {{ok:false,error:...}} for Python \
-             errors. Limits: source {} bytes, each JSON value {} bytes, {} suspensions, \
+             errors. Limits: source {} bytes, each JSON value {} bytes, \
              {} ms sandbox execution, {} ms total wall time, {} bytes sandbox memory. \
              Tool API (names, descriptions, JSON argument schemas): {}",
             self.limits.source_bytes,
             self.limits.value_bytes,
-            self.limits.suspensions,
             self.limits.execution_time.as_millis(),
             self.limits.wall_time.as_millis(),
             self.limits.memory_bytes,
@@ -387,28 +411,7 @@ impl CodeModeTool {
 
     async fn run(&self, code: String, inputs: Vec<(String, MontyObject)>) -> Result<Value, Error> {
         let limits = &self.factory.limits;
-        let config = ReplConfig {
-            script_name: "codemode.py".into(),
-            limits: Some(ResourceLimits {
-                max_memory: Some(limits.memory_bytes),
-                max_feed_duration: Some(limits.execution_time),
-                max_turn_duration: Some(limits.execution_time),
-                max_recursion_depth: 100,
-                max_suspensions: limits.suspensions,
-                ..Default::default()
-            }),
-            os_policy: OsPolicy {
-                datetime: DateTimeSource::Fixed {
-                    unix_seconds: 0,
-                    microsecond: 0,
-                },
-                random_start: RandomStart::Seed(RandomSeed::Int(0.into())),
-                sleep: SleepMode::CallHost,
-                ..Default::default()
-            },
-            stream_async_calls: false,
-            ..Default::default()
-        };
+        let config = limits.repl_config("codemode.py");
         let mut session = self.factory.pool.checkout(&config).await?;
         let result = self.drive(&mut session, code, inputs).await;
         // Never reuse interpreter state, including after exceptions/resource limits.
@@ -437,7 +440,6 @@ impl CodeModeTool {
         let mut event = session
             .feed(code, inputs, vec![], true, &mut discard_print)
             .await?;
-        let mut suspensions = 0;
         loop {
             if let TurnEvent::Complete(value) = event {
                 return Ok(
@@ -446,10 +448,6 @@ impl CodeModeTool {
                         Err(error) => script_error(&error, self.factory.limits.value_bytes),
                     },
                 );
-            }
-            suspensions += 1;
-            if suspensions > self.factory.limits.suspensions {
-                return Err(Error::Limit("suspensions"));
             }
             event = match event {
                 TurnEvent::FunctionCall {
@@ -518,8 +516,7 @@ fn script_error(message: &str, max_bytes: usize) -> Value {
     json!({"ok":false, "error":&message[..end], "truncated":end < message.len()})
 }
 
-/// Monty 1.7 also uses RuntimeError for protocol/frame failures and forced
-/// suspension-budget aborts. The latter even has Python frames. Its public error
+/// Monty 1.7 also uses RuntimeError for protocol/frame failures. Its public error
 /// does not carry a reliable origin discriminator, so keep this ambiguous class
 /// fatal rather than parsing diagnostic text or weakening upstream resource limits.
 fn is_python_exception(exception: &MontyException) -> bool {

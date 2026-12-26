@@ -234,7 +234,7 @@ Classification comes from error variants and codec budget checks, never diagnost
 string matching. Unsupported native results remain `HostValue`, and preflight
 `InputValue`, configuration, worker transport, memory/time ceilings and shared
 retained-state failures remain fatal. Monty 1.7 represents protocol/frame failures
-and forced suspension-budget aborts as `RuntimeError`, sometimes with Python frames,
+as `RuntimeError`,
 without a reliable public origin discriminator. This ambiguous exception class
 therefore remains fatal, **including Python-raised `RuntimeError`**; ordinary
 `NameError`, `SyntaxError`, `TypeError`, `ValueError`, etc. remain correctable.
@@ -312,7 +312,6 @@ Defaults and semantics:
 | Worker memory | 64 MiB, retained as a ceiling across restores |
 | Source | 64 KiB |
 | Each input/argument/result/final JSON value | 256 KiB compact encoded JSON; depth 32, signed i64 integers, finite floats |
-| Suspensions | 100 across the entire invocation, including denied calls/name lookups; restored announcements do not count again |
 | Python stack | 100 frames |
 | VM execution | 2 seconds cumulative active interpreter execution, preserved by Monty dumps (the existing pool uses the active wall clock, not CPU-only accounting) |
 | Active wall time | 10 seconds cumulatively across validation, checkout, execution, codec, dump, termination and restore; excludes callback construction/polling/waiting, including child-agent time |
@@ -320,8 +319,11 @@ Defaults and semantics:
 | Factory-wide retained state | **64 MiB** (`HostLimits::retained_state_bytes`), shared across clones; dump bytes + two configured JSON-value allowances per pending callback; fail-fast admission |
 | Worker-frame decode allocation | 8 MiB, in addition to Monty's transport frame bounds; not a bound on all host allocations |
 
-A new checkout does not replenish any invocation limit. Existing codemode and
-`run_pure` behavior is unchanged, including their whole-invocation wall deadlines.
+A new checkout does not replenish any invocation limit. Codemode and
+`run_pure` retain their whole-invocation wall deadlines. No entrypoint budgets
+interpreter suspensions. Monty 1.7 requires a numeric field and otherwise defaults
+to 1,000, so the adapter uses the full `usize` range. Callers can budget the
+operations they care about without counting VM round trips.
 The nondeterminism caveat below applies to restored programs too: do not use
 process-dependent hashing/identity as evidence.
 
@@ -387,12 +389,11 @@ results. This is a **known limitation**, not evidence of deterministic execution
 Exact lockstep comparison will branch on those differences; it cannot turn an
 unstable observation into a stable one, and strict feedback resolution can fail.
 
-Defaults: 64 MiB worker memory, 64 KiB source, 256 KiB encoded JSON values, 100
-suspensions, 100 stack frames, two seconds of VM execution, and a ten-second whole
+Defaults: 64 MiB worker memory, 64 KiB source, 256 KiB encoded JSON values,
+100 stack frames, two seconds of VM execution, and a ten-second whole
 invocation wall deadline. The host decoder has an additional 8 MiB allocation
 budget per worker frame. The pool has finite checkout/request deadlines. These
-are separate from lockstep's assistant-turn budget. Denied calls and unresolved
-names consume suspension allowance too.
+are separate from lockstep's assistant-turn budget.
 
 **Host Rust callbacks are still trusted application code.** They must be bounded,
 read-only, and return stable observations. Codemode callbacks execute synchronously;
@@ -487,7 +488,7 @@ clock/random configuration, resources, cancellation, host panic, environment
 isolation, and `3 / 0 / 1` fresh model requests across fresh/replayed/changed evidence.
 `tests/host.rs` additionally covers concurrent nested calls beyond pool capacity,
 state/alias/stack/PRNG preservation and callback-once behavior, failures and panics,
-cancellation, host-wait exclusion, cumulative active/VM time, suspension/memory
+cancellation, host-wait exclusion, cumulative active/VM time, memory
 limits across restores, bounded dumps, shared retained-state exhaustion without
 waiting, and reservation release on resume/failure/cancellation. Typed reference tests also
 exercise callable inputs and callback results, mixed arguments, catchable rejection,

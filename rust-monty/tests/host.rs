@@ -404,17 +404,9 @@ async fn correctable_errors_end_the_program_without_retry_and_release_owned_stat
 
 #[tokio::test]
 #[ignore = "requires native Monty 1.7.0"]
-async fn suspension_abort_and_ambiguous_runtime_errors_remain_fatal_in_both_paths() -> TestResult {
-    let factory = CodeModeFactory::new(
-        worker(),
-        Limits {
-            suspensions: 1,
-            ..Limits::default()
-        },
-    )
-    .await?;
+async fn ambiguous_runtime_errors_remain_fatal_in_both_paths() -> TestResult {
+    let factory = CodeModeFactory::new(worker(), Limits::default()).await?;
     for source in [
-        "for i in range(2):\n    try:\n        unknown()\n    except NameError:\n        pass",
         "raise RuntimeError('user failure')",
         "import os\nos.getenv('HOME')",
         "import os\nos.urandom(1)",
@@ -431,8 +423,6 @@ async fn suspension_abort_and_ambiguous_runtime_errors_remain_fatal_in_both_path
             match error {
                 Error::Sandbox(PoolError::Runtime(exception)) => {
                     assert_eq!(exception.exc_type(), ExcType::RuntimeError);
-                    // Upstream's forced AbortFeed has a traceback just like a
-                    // Python-raised RuntimeError; frames cannot establish origin.
                     assert!(!exception.traceback().is_empty());
                 }
                 other => panic!("unexpected error: {other:?}"),
@@ -720,7 +710,6 @@ async fn wall_budget_excludes_host_wait_but_accumulates_active_segments() -> Tes
         Limits {
             wall_time: Duration::from_millis(300),
             execution_time: Duration::from_secs(10),
-            suspensions: 10_000,
             ..Limits::default()
         },
     )
@@ -751,7 +740,6 @@ async fn limits_apply_across_restores_and_snapshot_size_is_bounded() -> TestResu
         Limits {
             source_bytes: 1024,
             value_bytes: 128,
-            suspensions: 3,
             ..Limits::default()
         },
     )
@@ -788,28 +776,18 @@ async fn limits_apply_across_restores_and_snapshot_size_is_bounded() -> TestResu
             .await,
         Err(Error::Python(_))
     ));
+    // Denied names still raise NameError; they do not consume a separate
+    // counter or prevent a later legitimate callback after a restore.
     let mut calls = 0;
-    assert!(
-        factory
-            .run_with_host(
-                "for i in range(4):\n    host()",
-                &Value::Null,
-                &["host".into()],
-                |name, args| {
-                    calls += 1;
-                    echo(name, args)
-                }
-            )
-            .await
-            .is_err()
-    );
-    assert_eq!(
-        calls, 3,
-        "restored announcement must not count twice or reset the total"
-    );
-    calls = 0;
-    assert!(factory.run_with_host("host()\nfor i in range(4):\n    try:\n        unknown()\n    except NameError:\n        pass\nhost()", &Value::Null, &["host".into()], |name, args| { calls += 1; echo(name, args) }).await.is_err());
-    assert_eq!(calls, 1, "denied name lookups count across restore");
+    let value = factory.run_with_host(
+        "host()\nfor i in range(101):\n    try:\n        unknown()\n    except NameError:\n        pass\nhost(n=i)",
+        &Value::Null, &["host".into()], |name, args| {
+            calls += 1;
+            echo(name, args)
+        }
+    ).await?;
+    assert_eq!(value, json!({"n":100}));
+    assert_eq!(calls, 2);
     let source = format!(
         "retained = 'x' * {}\nhost()\nlen(retained)",
         HostLimits::default().snapshot_bytes + 1
@@ -828,7 +806,6 @@ async fn limits_apply_across_restores_and_snapshot_size_is_bounded() -> TestResu
         Limits {
             execution_time: Duration::from_millis(100),
             wall_time: Duration::from_secs(20),
-            suspensions: 200,
             ..Limits::default()
         },
     )

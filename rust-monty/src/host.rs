@@ -8,11 +8,10 @@ use std::{
     sync::atomic::Ordering,
 };
 
-use monty_pool::{Checkout, PoolError, ReplConfig, ResumeValue, TurnEvent, on_print_sync};
-use monty_types::{
-    CallArgs, DateTimeSource, ExcType, MontyException, MontyObject, ObjectRef, OsPolicy,
-    RandomSeed, RandomStart, ResourceLimits, SleepMode,
-};
+#[cfg(test)]
+use monty_pool::ReplConfig;
+use monty_pool::{Checkout, PoolError, ResumeValue, TurnEvent, on_print_sync};
+use monty_types::{CallArgs, ExcType, MontyException, MontyObject, ObjectRef};
 use serde_json::Value;
 use tokio::{sync::OwnedSemaphorePermit, time::Instant};
 
@@ -251,8 +250,8 @@ impl CodeModeFactory {
     ///
     /// `wall_time` is cumulative active time, including transport, checkout and
     /// snapshot work, excluding only callback construction/polling/waiting.
-    /// Execution/memory limits survive restores; suspensions are also counted
-    /// outside the VM. Each dump is bounded by `HostLimits::snapshot_bytes`. Factory
+    /// Execution/memory limits survive restores. Each dump is bounded by
+    /// `HostLimits::snapshot_bytes`. Factory
     /// clones share `HostLimits::retained_state_bytes` of encoded-state reservations:
     /// dump bytes plus two `value_bytes` allowances per pending callback. If no
     /// room remains, fail immediately with `Error::Limit("retained state bytes")`
@@ -437,33 +436,11 @@ impl CodeModeFactory {
             names,
             callable: callbacks.call.is_some(),
         };
-        let config = ReplConfig {
-            script_name: "program.py".into(),
-            limits: Some(ResourceLimits {
-                max_memory: Some(self.limits.memory_bytes),
-                max_feed_duration: Some(self.limits.execution_time),
-                max_turn_duration: Some(self.limits.execution_time),
-                max_recursion_depth: 100,
-                max_suspensions: self.limits.suspensions,
-                ..Default::default()
-            }),
-            os_policy: OsPolicy {
-                datetime: DateTimeSource::Fixed {
-                    unix_seconds: 0,
-                    microsecond: 0,
-                },
-                random_start: RandomStart::Seed(RandomSeed::Int(0.into())),
-                sleep: SleepMode::CallHost,
-                ..Default::default()
-            },
-            stream_async_calls: false,
-            ..Default::default()
-        };
+        let config = self.limits.repl_config("program.py");
         remaining = remaining
             .checked_sub(started.elapsed())
             .ok_or(Error::Deadline)?;
         let mut restore: Option<PendingResume<C::Value>> = None;
-        let mut suspensions = 0usize;
         loop {
             let started = Instant::now();
             let segment = tokio::time::timeout(remaining, async {
@@ -532,7 +509,7 @@ impl CodeModeFactory {
                             )
                             .await?
                     };
-                    self.host_segment(&mut session, event, &routes, &mut suspensions, &channel)
+                    self.host_segment(&mut session, event, &routes, &channel)
                         .await
                 }
                 .await;
@@ -589,7 +566,6 @@ impl CodeModeFactory {
         session: &mut Checkout,
         mut event: TurnEvent,
         routes: &Routes<'_>,
-        suspensions: &mut usize,
         channel: &C,
     ) -> Result<Segment<C::Value>, Error> {
         let mut discard_print = on_print_sync(|_, _| {});
@@ -600,10 +576,6 @@ impl CodeModeFactory {
                     .map(Segment::Complete)
                     .map_err(Error::Python);
             }
-            if *suspensions >= self.limits.suspensions {
-                return Err(Error::Limit("suspensions"));
-            }
-            *suspensions += 1;
             event = match event {
                 TurnEvent::FunctionCall {
                     function_name,

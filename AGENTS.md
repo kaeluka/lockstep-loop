@@ -359,8 +359,9 @@ requires deterministic programs: it does not enforce stable observations for
 arbitrary model-generated Python. Do not advertise injected-name blacklists as a
 purity boundary; annotation evaluation, exception cleanup, and native methods can
 bypass them. A real-worker diagnostic reproduces hash variation across processes.
-Budgets cover sandbox memory/execution, suspensions, value/source sizes, and wall
-time; synchronous native callbacks remain trusted and cannot be forcibly preempted.
+Budgets cover sandbox memory/execution, value/source sizes, and wall time.
+Do not count interpreter suspensions as operations. Callers decide which operations
+to budget; synchronous native callbacks remain trusted and cannot be forcibly preempted.
 Ordinary Python errors are typed JSON observations; infrastructure failures propagate.
 All intermediate host reads stay inside the tool unless its returned value exposes
 them: replay/refinement happens at the complete code-tool result, not each inner read.

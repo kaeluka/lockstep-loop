@@ -108,7 +108,7 @@ external-function objects for undefined **identifier** calls. Checking only the
 native function node plus a registry of identifier-like names would not establish
 host-only origin. Here those synthesized names cannot equal a registry name. All
 name/attribute lookup requests are answered with absence. Unknown calls are
-denied and consume suspension allowance. The ordinary named-function allowlist
+denied. The ordinary named-function allowlist
 never includes transport names. `run_with_typed_host` denies reference calls.
 
 In callable mode the adapter accepts only a native `FunctionCall` event with
@@ -134,10 +134,10 @@ the host.
 ## Budgets and scheduling
 
 All three host entrypoints use the same `run_with_channel` worker/suspension loop.
-There is no typed-only scheduler. Source/execution/memory/suspension budgets,
+There is no typed-only scheduler. Source/execution/memory budgets,
 cumulative active wall time, dump bounds, cancellation, panic handling,
 restore-announcement checking and release-before-callback behavior are shared.
-`Limits::suspensions` remains `usize`.
+Host round trips are not a budget unit. Callers choose which operations to count.
 
 - Ordinary data retains its compact JSON byte weight and depth limit of 32.
 - Each reference occurrence is a scalar with **96 admission bytes**. This includes
@@ -228,7 +228,7 @@ attributes stay ordinary data at the host boundary. Neither the negative routes
 nor calling the exact name as a string dispatches a reference callback, even in
 callable mode. Separate tests exercise genuine inputs, aliases, named and direct
 callback results, mixed arguments, rejection at the original call site, and
-cancellation and suspension accounting with a one-worker pool.
+cancellation and retained-state accounting with a one-worker pool.
 
 The ignored real-worker tests in `src/host/typed_tests.rs` intentionally access the
 private semaphore; run them with `cargo test --lib -- --ignored`. They use **32 KiB
@@ -242,7 +242,7 @@ They cover:
 - one-worker concurrent clones sharing registry/dump capacity, with typed and
   JSON contenders failing before host dispatch while a callback is parked;
 - normal completion, dropped futures, Tokio task abort, cancellation during active
-  resume, Python/final-value failures and suspension-budget abort;
+  resume, Python/final-value failures and repeated denied calls;
 - callback construction/poll panics and callback errors, both before and after the
   first reference, plus unsupported, oversized and over-deep callback results;
 - registry growth overflow after individually admissible callback results, with

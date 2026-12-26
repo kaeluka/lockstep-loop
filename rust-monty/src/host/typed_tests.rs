@@ -17,7 +17,6 @@ async fn factory(value: usize, capacity: usize) -> Result<CodeModeFactory, Error
         std::env::var_os("MONTY_BIN").expect("set trusted MONTY_BIN"),
         Limits {
             value_bytes: value,
-            suspensions: 8,
             ..Limits::default()
         },
         HostLimits {
@@ -246,13 +245,8 @@ async fn direct_calls_release_the_worker_and_recover_all_permits() -> TestResult
             Box::pin(async { Err(Error::CallRejected("雪".repeat(VALUE))) })
         },
     ).await;
-    assert!(
-        matches!(result, Err(Error::Limit("suspensions")))
-            || matches!(&result,
-        Err(Error::Sandbox(monty_pool::PoolError::Runtime(e))) if e.exc_type() == monty_types::ExcType::RuntimeError),
-        "{result:?}"
-    );
-    assert_eq!(calls, factory.limits.suspensions);
+    assert_eq!(result?, HostValue::Null);
+    assert_eq!(calls, 10);
     successor(&factory).await?;
     factory.close().await;
     Ok(())
@@ -366,8 +360,7 @@ async fn typed_result_admission_and_panics_release_all_permits_before_and_after_
 
 #[tokio::test]
 #[ignore = "requires native Monty 1.7.0"]
-async fn registry_growth_python_failures_suspension_abort_and_active_cancellation_recover()
--> TestResult {
+async fn registry_growth_python_failures_and_active_cancellation_recover() -> TestResult {
     // Two entries fit, three do not. Exact permit checks detect even a small
     // (256-byte) leak; successors use this same capacity, never default 64 MiB.
     let factory = factory(256, 4096).await?;
@@ -381,7 +374,7 @@ async fn registry_growth_python_failures_suspension_abort_and_active_cancellatio
         (
             "r = mint()\nfor i in range(10):\n    try:\n        unknown()\n    except NameError:\n        pass",
             1,
-            "suspensions",
+            "success",
         ),
     ] {
         let mut calls = 0;
@@ -404,11 +397,8 @@ async fn registry_growth_python_failures_suspension_abort_and_active_cancellatio
             match expected_error {
                 "registry" => matches!(result, Err(Error::Limit("host reference registry bytes"))),
                 "python" => matches!(result, Err(Error::Python(_))),
-                // Upstream may abort its feed before the adapter's own counter.
-                _ =>
-                    matches!(&result, Err(Error::Limit("suspensions")))
-                        || matches!(&result,
-                Err(Error::Sandbox(monty_pool::PoolError::Runtime(e))) if e.exc_type() == monty_types::ExcType::RuntimeError),
+                "success" => matches!(result, Ok(HostValue::Null)),
+                _ => unreachable!(),
             },
             "{source}: {result:?}"
         );
